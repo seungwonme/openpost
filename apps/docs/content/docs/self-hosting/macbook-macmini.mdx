@@ -177,7 +177,7 @@ The production OpenPost runtime for this fork runs on the Mac mini. Develop over
 ```text
 SSH -> /Users/aiden/Dev/1-project/openpost
      -> Docker Compose OpenPost (127.0.0.1:18081)
-     -> aiden-edge Docker network
+     -> aiden-openpost-edge Docker network
      -> Caddy gateway
      -> macmini-services Cloudflare Tunnel
      -> https://post.aidenahn.com
@@ -195,13 +195,13 @@ The MacBook instance is stopped. Do not run a second worker against the same wor
 - Runtime image: `DEPLOY_IMAGE` in the private `.env`, written by `scripts/fork/macmini-deploy.sh`
 - Backups: `/Users/aiden/Backups/openpost/<timestamp>/`, one per deployment
 - OpenPost host port: `127.0.0.1:18081`
-- Shared network: `aiden-edge`
+- Ingress network: `aiden-openpost-edge` (`172.30.250.0/24`, shared only with the gateway, which has the fixed address `172.30.250.250`)
 - Ingress checkout: `/Users/aiden/Dev/agent-portability`
 - Ingress tunnel: `macmini-services`
 
 The base Compose file remains portable for ordinary local users. On the Mac
 mini, always layer the Mac mini deployment file over it so the recorded image,
-private host binding, shared ingress network, and named volume are applied
+private host binding, ingress network, and named volume are applied
 together. The deploy script also writes `COMPOSE_FILE` to `.env`, so a plain
 `docker compose` in the checkout uses both files, and the overlay refuses to
 start without `DEPLOY_IMAGE`:
@@ -215,6 +215,26 @@ Run them from that checkout; the base file's `env_file` entry is intentionally
 not copied into the repository's public documentation.
 
 Keep `.env` private. It contains the stable `OPENPOST_ENCRYPTION_KEY` and `OPENPOST_JWT_SECRET`, and must not be committed or copied into GitHub issues.
+
+### Trusted proxy address
+
+OpenPost accepts `X-Forwarded-Proto` only from the addresses in `OPENPOST_TRUSTED_PROXY_CIDRS`. On the Mac mini the only proxy is the Caddy gateway, so set this in the private `.env`:
+
+```dotenv
+OPENPOST_TRUSTED_PROXY_CIDRS=172.30.250.250/32
+```
+
+`172.30.250.250` is the gateway's fixed address on `aiden-openpost-edge`. OpenPost joins only that network, so the gateway always connects from that address, and recreating either container does not change it. The shared `aiden-edge` network hands out addresses in start order and is no longer used for OpenPost.
+
+If the value does not match the gateway's address, every cookie-session `POST` fails with 403 `cross-site session request rejected`. Check it after changing the ingress project or the network:
+
+```sh
+docker inspect aiden-ingress-gateway-1 \
+  --format '{{(index .NetworkSettings.Networks "aiden-openpost-edge").IPAddress}}'
+docker compose exec openpost printenv OPENPOST_TRUSTED_PROXY_CIDRS
+```
+
+The network is created by the ingress project, so start ingress before the first `docker compose up` here. Roll back by restoring `docker-compose.macmini.yml` and `.env` from the latest backup directory and recreating `openpost`; `--restore` restores only the data volume and image.
 
 ### Develop and verify
 
