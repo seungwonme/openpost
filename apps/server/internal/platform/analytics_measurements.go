@@ -13,6 +13,7 @@ const (
 	AnalyticsMetricUnitCount        AnalyticsMetricUnit = "count"
 	AnalyticsMetricUnitMilliseconds AnalyticsMetricUnit = "milliseconds"
 	AnalyticsMetricUnitBasisPoints  AnalyticsMetricUnit = "basis_points"
+	AnalyticsMetricUnitUSDMicros    AnalyticsMetricUnit = "usd_micros"
 )
 
 type AnalyticsMetricAggregation string
@@ -33,7 +34,7 @@ const (
 // integer measurement. Scale is optional display metadata and does not change
 // the stored integer value.
 type AnalyticsMetricMetadata struct {
-	Unit        AnalyticsMetricUnit        `json:"unit" enum:"count,milliseconds,basis_points"`
+	Unit        AnalyticsMetricUnit        `json:"unit" enum:"count,milliseconds,basis_points,usd_micros"`
 	Aggregation AnalyticsMetricAggregation `json:"aggregation" enum:"current_snapshot,lifetime_total,reporting_period_total,reporting_period_average"`
 	Source      string                     `json:"source,omitempty"`
 	PeriodStart *time.Time                 `json:"period_start,omitempty"`
@@ -91,7 +92,7 @@ func (measurements AnalyticsMeasurements) ValuesAndMetadata(defaultSource string
 
 func validateAnalyticsMetricMetadata(meta AnalyticsMetricMetadata) error {
 	switch meta.Unit {
-	case AnalyticsMetricUnitCount, AnalyticsMetricUnitMilliseconds, AnalyticsMetricUnitBasisPoints:
+	case AnalyticsMetricUnitCount, AnalyticsMetricUnitMilliseconds, AnalyticsMetricUnitBasisPoints, AnalyticsMetricUnitUSDMicros:
 	default:
 		return fmt.Errorf("unsupported unit %q", meta.Unit)
 	}

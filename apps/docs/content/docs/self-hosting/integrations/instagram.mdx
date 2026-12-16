@@ -163,6 +163,14 @@ Location search is unavailable for these accounts because it relies on Facebook 
 2. For direct login, authorize the Instagram professional account. For Facebook Login, sign in with the person who manages the linked Page, grant Page access, and select the Instagram account returned by Meta. For Unified Login, choose the business portfolio and share the Instagram account, then select it in OpenPost.
 3. Publish one image with a short caption. Confirm the result in OpenPost and on Instagram. Test Reels, carousels, and Stories separately if you need them. Instagram requires media; OpenPost can turn text-only drafts into image cards before publishing. Optional Comments and replies, Direct messages, and Analytics start disabled per account.
 
+## Check analytics access
+
+Turn on **Analytics** for the account. For post insights and 30-day account reports, grant `instagram_business_manage_insights` with direct login or `instagram_manage_insights` with Facebook Login or Unified Login. Reconnect after changing permissions. Current follower, following, and post counts can still appear without insight access.
+
+OpenPost records account views, reach, accounts engaged, likes, comments, Story replies, shares, reposts, saves, and total interactions when Instagram returns them. A missing value means Instagram did not report that metric.
+
+Post metrics depend on the format. A single Reel can include total and average watch time and the percentage of viewers who skipped in the first three seconds. OpenPost requests Story replies and link taps during the first 24 hours and keeps the last available reading after expiry. Stories with few viewers may have no insights. If Instagram reports that a post is inaccessible, check that the connected account can still open it.
+
 ## Receive comment and message webhooks
 
 Meta sends Instagram comment and message events to your server as webhooks. Without them, OpenPost can read comments and messages only when they are fetched, and Comments and Direct messages stay slow to update. Until webhooks arrive, comments on media published outside OpenPost are checked about every five minutes, and messages at least every 15 minutes while an active message workflow watches the account. Two parts must be in place: a callback URL and verify token in the Meta dashboard, and a per-account subscription that OpenPost makes for you.

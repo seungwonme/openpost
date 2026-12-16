@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var metaInsightMetricByName = map[string]string{
@@ -23,17 +26,23 @@ var metaInsightMetricByName = map[string]string{
 	"reach":                              MetricReach,
 	"post_total_media_view_unique":       MetricReach,
 	"page_story_impressions_by_story_id_unique": MetricReach,
-	"likes":                     MetricLikes,
-	"post_reactions_like_total": MetricLikes,
-	"comments":                  MetricComments,
-	"replies":                   MetricComments,
-	"pages_fb_story_replies":    MetricComments,
-	"reposts":                   MetricReposts,
-	"quotes":                    MetricQuotes,
-	"shares":                    MetricShares,
-	"pages_fb_story_shares":     MetricShares,
-	"saved":                     MetricSaves,
-	"post_clicks":               MetricClicks,
+	"likes":                          MetricLikes,
+	"post_reactions_like_total":      MetricLikes,
+	"comments":                       MetricComments,
+	"replies":                        MetricComments,
+	"pages_fb_story_replies":         MetricComments,
+	"reposts":                        MetricReposts,
+	"quotes":                         MetricQuotes,
+	"shares":                         MetricShares,
+	"pages_fb_story_shares":          MetricShares,
+	"saved":                          MetricSaves,
+	"link_clicks":                    MetricClicks,
+	"follows":                        "follows",
+	"profile_visits":                 "profile_visits",
+	"total_interactions":             MetricEngagements,
+	"ig_reels_avg_watch_time":        MetricAverageViewDuration,
+	"ig_reels_video_view_total_time": MetricEstimatedWatchTime,
+	"post_clicks":                    MetricClicks,
 	"pages_fb_story_thread_lightweight_reactions": MetricReactions,
 	"post_video_likes_by_reaction_type":           MetricReactions,
 	"story_interaction":                           MetricEngagements,
@@ -163,59 +172,158 @@ func (i *InstagramAdapter) AnalyticsSupport() AnalyticsSupport {
 
 func (i *InstagramAdapter) FetchAccountAnalytics(ctx context.Context, accessToken string, input AccountAnalyticsRequest) (AnalyticsValues, error) {
 	query := url.Values{
-		"fields":              {"followers_count,media_count"},
+		"fields":              {"followers_count,follows_count,media_count"},
 		oauthParamAccessToken: {accessToken},
 	}
-	body, err := DoRequest(ctx, http.MethodGet, i.graphURL(input.AccountID)+"?"+query.Encode(), nil, nil)
+	body, err := doMetaRequest(ctx, http.MethodGet, i.graphURL(input.AccountID)+"?"+query.Encode(), nil, nil)
 	if err != nil {
-		return nil, fmt.Errorf("instagram account analytics: %w", err)
+		return nil, fmt.Errorf("instagram account analytics: %w", normalizeMetaAnalyticsError(err))
 	}
 	var response struct {
-		FollowersCount *int64 `json:"followers_count"`
-		MediaCount     *int64 `json:"media_count"`
+		FollowersCount *int64          `json:"followers_count"`
+		FollowsCount   *int64          `json:"follows_count"`
+		MediaCount     *int64          `json:"media_count"`
+		Error          json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, fmt.Errorf("decoding instagram account analytics: %w", err)
 	}
+	if err := metaGraphEmbeddedError(response.Error); err != nil {
+		return nil, normalizeMetaAnalyticsError(err)
+	}
 	values := AnalyticsValues{}
 	addOptionalMetric(values, MetricFollowers, response.FollowersCount)
+	addOptionalMetric(values, MetricFollowing, response.FollowsCount)
 	addOptionalMetric(values, MetricPosts, response.MediaCount)
 	return values, nil
 }
 
 func (i *InstagramAdapter) FetchContentAnalytics(ctx context.Context, accessToken string, input ContentAnalyticsRequest) (AnalyticsValues, error) {
+	ids := uniqueNonEmpty(input.ExternalIDs)
 	total := AnalyticsValues{}
-	for _, externalID := range uniqueNonEmpty(input.ExternalIDs) {
-		baseQuery := url.Values{
-			"fields":              {"like_count,comments_count"},
-			oauthParamAccessToken: {accessToken},
-		}
-		body, err := DoRequest(ctx, http.MethodGet, i.graphURL(externalID)+"?"+baseQuery.Encode(), nil, nil)
+	for _, id := range ids {
+		item := AnalyticsValues{}
+		product, err := i.fetchMediaCounts(ctx, accessToken, id, item, input)
 		if err != nil {
-			return nil, fmt.Errorf("instagram content analytics: %w", err)
+			return nil, fmt.Errorf("instagram media counts: %w", err)
 		}
-		var base struct {
-			LikeCount     *int64 `json:"like_count"`
-			CommentsCount *int64 `json:"comments_count"`
-		}
-		if err := json.Unmarshal(body, &base); err != nil {
-			return nil, fmt.Errorf("decoding instagram content analytics: %w", err)
-		}
-		addOptionalMetric(total, MetricLikes, base.LikeCount)
-		addOptionalMetric(total, MetricComments, base.CommentsCount)
 
-		response, err := fetchMetaInsights(
-			ctx,
-			i.graphURL(externalID+"/insights"),
-			accessToken,
-			[]string{"views", "reach", "saved", "shares"},
-		)
-		if err != nil {
-			return nil, fmt.Errorf("instagram content insights: %w", err)
+		if product == "STORY" && !input.PublishedAt.IsZero() && input.ReportingPeriodEnd.Sub(input.PublishedAt) >= 24*time.Hour {
+			// Unsupported keeps the last snapshot visible. Expiry does not mean deletion.
+			return nil, NewAnalyticsError(AnalyticsStatusUnsupported, "instagram_story_expired")
 		}
-		addMetaInsights(total, response)
+		groups := instagramMediaMetricGroups(product, len(ids) == 1)
+		response, err := fetchMetaInsightGroups(ctx, i.graphURL(id+"/insights"), url.Values{oauthParamAccessToken: {accessToken}}, groups)
+		if err != nil {
+			// Keep genuine base counts if this format has no compatible insight metric.
+			if !isMetaInsightParameterError(err) || len(item) == 0 {
+				return nil, fmt.Errorf("instagram content insights: %w", metaContentReadError(err))
+			}
+		}
+		addMetaInsights(item, response)
+		AddAnalyticsValues(total, item)
 	}
 	return total, nil
+}
+
+func (i *InstagramAdapter) fetchMediaCounts(ctx context.Context, token, id string, item AnalyticsValues, input ContentAnalyticsRequest) (string, error) {
+	if input.Profile == "story" || input.OutputProfile == "instagram.story" {
+		return "STORY", nil
+	}
+	fields := "like_count,comments_count"
+	// Imported posts may lack a format. Facebook Login exposes the product
+	// in this same read, so imported Reels need no discovery request.
+	if input.Profile == "" && input.OutputProfile == "" && !i.instagramLogin && !i.unifiedLogin {
+		fields += ",media_product_type"
+	}
+	query := url.Values{"fields": {fields}, oauthParamAccessToken: {token}}
+	body, err := doMetaRequest(ctx, http.MethodGet, i.graphURL(id)+"?"+query.Encode(), nil, nil)
+	if err != nil {
+		return "", metaContentReadError(normalizeMetaAnalyticsError(err))
+	}
+	var base struct {
+		LikeCount     *int64          `json:"like_count"`
+		CommentsCount *int64          `json:"comments_count"`
+		Product       string          `json:"media_product_type"`
+		Error         json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(body, &base); err != nil {
+		return "", fmt.Errorf("decode media counts: %w", err)
+	}
+	if err := metaGraphEmbeddedError(base.Error); err != nil {
+		return "", metaContentReadError(normalizeMetaAnalyticsError(err))
+	}
+	if base.Product != "STORY" {
+		addOptionalMetric(item, MetricLikes, base.LikeCount)
+		addOptionalMetric(item, MetricComments, base.CommentsCount)
+	}
+	if input.OutputProfile == "instagram.reel" || input.Profile == "short_video" {
+		return "REELS", nil
+	}
+	return base.Product, nil
+}
+
+func normalizeMetaAnalyticsError(err error) error {
+	var failure *HTTPError
+	if !errors.As(err, &failure) {
+		return err
+	}
+	// A conflicting Graph code must not replace HTTP throttling, permission
+	// or outage status. Preserve the original retry hint in every case.
+	original := *failure
+	err = normalizeMetaPublishError(err)
+	if original.StatusCode != http.StatusBadRequest && original.StatusCode != failure.StatusCode {
+		*failure = original
+	}
+	return err
+}
+
+func metaContentReadError(err error) error {
+	// Meta reports inaccessible and missing objects as code 100/subcode 33.
+	// Only a read of this content gets not-found backoff, never a publish.
+	var failure *HTTPError
+	if errors.As(err, &failure) && failure.Code == metaUnavailableTargetCode && failure.StatusCode == http.StatusBadRequest {
+		failure.StatusCode = http.StatusNotFound
+	}
+	return err
+}
+
+func instagramMediaMetricGroups(product string, single bool) []string {
+	if product == "STORY" {
+		return []string{"views,reach", "replies,shares", "link_clicks", "profile_visits,follows", "reposts,total_interactions"}
+	}
+	if product == "REELS" {
+		groups := []string{"views,reach", "saved,shares", "ig_reels_video_view_total_time", "reposts,total_interactions"}
+		// Ratios and averages cannot be summed across media.
+		if single {
+			groups = append(groups, "ig_reels_avg_watch_time,reels_skip_rate")
+		}
+		return groups
+	}
+	return []string{"views,reach", "saved,shares", "profile_visits,follows", "reposts,total_interactions"}
+}
+
+func (i *InstagramAdapter) AnalyticsFailureMessage(status AnalyticsStatus, code string) string {
+	// The shared rate-limit and reconnect messages take precedence over a
+	// conflicting Graph parameter code. Story audience thresholds are the
+	// exception: Graph also reports those as permission error 10.
+	if status == AnalyticsStatusRateLimited || (status == AnalyticsStatusPermissionRequired && code != "meta:permission:10") {
+		return ""
+	}
+	switch code {
+	case "instagram_story_expired":
+		return "Instagram reports story insights only during the first 24 hours."
+	case metaUnavailableTargetCode:
+		return "Instagram cannot access this media. Check that it still exists and is visible to this account."
+	case "meta:100":
+		return "Instagram rejected the request. Check that you selected the correct account."
+	case "100":
+		return "Instagram could not report the requested insights."
+	case "meta:permission:10":
+		return "Check Instagram analytics access. Stories may also have too few viewers to show insights."
+	default:
+		return ""
+	}
 }
 
 func (t *ThreadsAdapter) AnalyticsSupport() AnalyticsSupport {
@@ -252,7 +360,7 @@ func (t *ThreadsAdapter) FetchContentAnalytics(ctx context.Context, accessToken 
 			[]string{"views", "likes", "replies", "reposts", "quotes", "shares"},
 		)
 		if err != nil {
-			return nil, fmt.Errorf("threads content analytics: %w", err)
+			return nil, fmt.Errorf("threads content analytics: %w", metaContentReadError(err))
 		}
 		addMetaInsights(total, response)
 	}
@@ -260,16 +368,156 @@ func (t *ThreadsAdapter) FetchContentAnalytics(ctx context.Context, accessToken 
 	return total, nil
 }
 
+func (i *InstagramAdapter) FetchAccountAnalyticsMeasurements(ctx context.Context, token string, input AccountAnalyticsRequest) (AnalyticsMeasurements, error) {
+	counts, err := i.FetchAccountAnalytics(ctx, token, input)
+	if err != nil {
+		return nil, err
+	}
+	current := metaMeasurements(counts, AnalyticsMetricAggregationCurrentSnapshot, "instagram")
+	// The profile still works for existing grants without insight access.
+	if len(MissingAnalyticsScopes(strings.Join(input.GrantedScopes, " "), i.AnalyticsSupport().ContentRequiredScopes)) > 0 {
+		return current, nil
+	}
+	return addMetaAccountReport(ctx, token, input, i.graphURL(input.AccountID+"/insights"), current, "instagram")
+}
+
+func (t *ThreadsAdapter) FetchAccountAnalyticsMeasurements(ctx context.Context, token string, input AccountAnalyticsRequest) (AnalyticsMeasurements, error) {
+	// Threads rejects date ranges on followers_count, which is a point-in-time value.
+	counts, err := t.FetchAccountAnalytics(ctx, token, input)
+	if err != nil {
+		return nil, err
+	}
+	current := metaMeasurements(counts, AnalyticsMetricAggregationCurrentSnapshot, "threads")
+	endpoint := "https://graph.threads.net/v1.0/" + url.PathEscape(input.AccountID) + "/threads_insights"
+	return addMetaAccountReport(ctx, token, input, endpoint, current, "threads")
+}
+
+func addMetaAccountReport(ctx context.Context, token string, input AccountAnalyticsRequest, endpoint string, current AnalyticsMeasurements, provider string) (AnalyticsMeasurements, error) {
+	start, end := input.ReportingPeriodStart.Truncate(time.Second), input.ReportingPeriodEnd.Truncate(time.Second)
+	if start.IsZero() || !start.Before(end) {
+		return current, nil
+	}
+	query := url.Values{oauthParamAccessToken: {token}, "since": {strconv.FormatInt(start.Unix(), 10)}, "until": {strconv.FormatInt(end.Unix(), 10)}}
+	groups := []string{"views", "likes,replies,reposts,quotes", "clicks"}
+	if provider == "instagram" {
+		query.Set("metric_type", "total_value")
+		query.Set("period", "day")
+		groups = []string{"views,reach", "likes,comments,shares,saves", "accounts_engaged,total_interactions", "replies,reposts"}
+	}
+	response, err := fetchMetaInsightGroups(ctx, endpoint, query, groups)
+	if err != nil {
+		if len(current) > 0 && isMetaInsightParameterError(err) {
+			return current, nil
+		}
+		return nil, fmt.Errorf("%s account insights: %w", provider, err)
+	}
+	for _, item := range response.Data {
+		value, ok := item.accountReportValue(provider)
+		if !ok {
+			continue
+		}
+		name := "report_" + item.Name
+		if provider == "threads" && item.Name == "views" {
+			name = "report_profile_views"
+		}
+		if provider == "instagram" && item.Name == "replies" {
+			name = "report_story_replies"
+		}
+		current[name] = AnalyticsMeasurement{Value: value, AnalyticsMetricMetadata: AnalyticsMetricMetadata{
+			Source: provider, Unit: AnalyticsMetricUnitCount, Aggregation: AnalyticsMetricAggregationReportingPeriodTotal, PeriodStart: &start, PeriodEnd: &end,
+		}}
+	}
+	return current, nil
+}
+
+func (item metaInsightMetric) accountReportValue(provider string) (int64, bool) {
+	if item.Period != "" && item.Period != "day" {
+		return 0, false
+	}
+	if value, ok := metaReportCount(item.TotalValue.Value); ok || provider != "threads" {
+		return value, ok
+	}
+	// Profile views are daily counts. Link clicks are grouped by URL.
+	// Never save the links themselves or count the last bucket alone.
+	switch item.Name {
+	case "views":
+		return sumMetaReportBuckets(item.Values)
+	case "clicks":
+		return sumMetaReportBuckets(item.LinkTotalValues)
+	default:
+		return 0, false
+	}
+}
+
+func metaReportCount(raw json.RawMessage) (int64, bool) {
+	value, err := strconv.ParseInt(strings.Trim(string(raw), "\""), 10, 64)
+	return value, err == nil && value >= 0
+}
+
+func sumMetaReportBuckets(items []metaInsightValue) (int64, bool) {
+	var sum int64
+	for _, item := range items {
+		value, ok := metaReportCount(item.Value)
+		if !ok || value > math.MaxInt64-sum {
+			return 0, false
+		}
+		sum += value
+	}
+	return sum, len(items) > 0
+}
+
+func (i *InstagramAdapter) FetchContentAnalyticsMeasurements(ctx context.Context, token string, input ContentAnalyticsRequest) (AnalyticsMeasurements, error) {
+	values, err := i.FetchContentAnalytics(ctx, token, input)
+	if err != nil {
+		return nil, err
+	}
+	return metaMeasurements(values, AnalyticsMetricAggregationLifetimeTotal, "instagram"), nil
+}
+
+func (t *ThreadsAdapter) FetchContentAnalyticsMeasurements(ctx context.Context, token string, input ContentAnalyticsRequest) (AnalyticsMeasurements, error) {
+	values, err := t.FetchContentAnalytics(ctx, token, input)
+	if err != nil {
+		return nil, err
+	}
+	return metaMeasurements(values, AnalyticsMetricAggregationLifetimeTotal, "threads"), nil
+}
+
+func metaMeasurements(values AnalyticsValues, aggregation AnalyticsMetricAggregation, source string) AnalyticsMeasurements {
+	items := make(AnalyticsMeasurements, len(values))
+	for key, value := range values {
+		meta := AnalyticsMetricMetadata{Source: source, Unit: AnalyticsMetricUnitCount, Aggregation: aggregation}
+		switch key {
+		case MetricEstimatedWatchTime:
+			meta.Unit = AnalyticsMetricUnitMilliseconds
+		case MetricAverageViewDuration:
+			meta.Unit = AnalyticsMetricUnitMilliseconds
+			meta.Aggregation = AnalyticsMetricAggregationCurrentSnapshot
+		case "skip_rate":
+			meta.Unit = AnalyticsMetricUnitBasisPoints
+			meta.Aggregation = AnalyticsMetricAggregationCurrentSnapshot
+		}
+		items[key] = AnalyticsMeasurement{Value: value, AnalyticsMetricMetadata: meta}
+	}
+	return items
+}
+
 type metaInsightsResponse struct {
-	Data []struct {
-		Name   string `json:"name"`
-		Values []struct {
-			Value json.RawMessage `json:"value"`
-		} `json:"values"`
-		TotalValue struct {
-			Value json.RawMessage `json:"value"`
-		} `json:"total_value"`
-	} `json:"data"`
+	Error json.RawMessage     `json:"error"`
+	Data  []metaInsightMetric `json:"data"`
+}
+
+type metaInsightMetric struct {
+	Name            string             `json:"name"`
+	Period          string             `json:"period"`
+	Values          []metaInsightValue `json:"values"`
+	LinkTotalValues []metaInsightValue `json:"link_total_values"`
+	TotalValue      struct {
+		Value json.RawMessage `json:"value"`
+	} `json:"total_value"`
+}
+
+type metaInsightValue struct {
+	Value json.RawMessage `json:"value"`
 }
 
 func fetchMetaInsights(
@@ -288,61 +536,86 @@ func fetchMetaInsightsWithPeriod(
 	metrics []string,
 	period string,
 ) (metaInsightsResponse, error) {
-	response, err := requestMetaInsights(ctx, endpoint, accessToken, metrics, period)
-	if err == nil || len(metrics) < 2 || !isMetaInsightParameterError(err) {
+	query := url.Values{oauthParamAccessToken: {accessToken}}
+	if period != "" {
+		query.Set("period", period)
+	}
+	return fetchMetaInsightGroups(ctx, endpoint, query, metrics)
+}
+
+// Try one batch first. Only a plain metric-parameter rejection can trigger
+// smaller, format-specific batches. Do not fan out on object or access errors.
+func fetchMetaInsightGroups(ctx context.Context, endpoint string, query url.Values, groups []string) (metaInsightsResponse, error) {
+	response, err := requestMetaInsights(ctx, endpoint, query, strings.Join(groups, ","))
+	if err == nil || len(groups) < 2 || !isMetaInsightParameterError(err) {
 		return response, err
 	}
 
-	// Meta insight availability varies by content type. Retry the batch one
-	// metric at a time so one unsupported counter does not hide valid ones.
-	combined := metaInsightsResponse{}
-	succeeded := false
-	for _, metric := range metrics {
-		item, itemErr := requestMetaInsights(ctx, endpoint, accessToken, []string{metric}, period)
-		if itemErr != nil {
-			if isMetaInsightParameterError(itemErr) {
-				continue
-			}
-			return metaInsightsResponse{}, itemErr
-		}
-		succeeded = true
-		combined.Data = append(combined.Data, item.Data...)
+	combined, rejected, readErr := readMetaInsightGroups(ctx, endpoint, query, groups)
+	if readErr != nil {
+		return metaInsightsResponse{}, readErr
 	}
-	// Code 100 also covers invalid parameters unrelated to metrics. If no
-	// request succeeded, preserve the original failure instead of empty success.
-	if !succeeded {
+	// A general parameter error (for example, a bad date range) affects
+	// every group. Do not keep probing individual metrics in that case.
+	if len(rejected) == len(groups) {
 		return metaInsightsResponse{}, err
 	}
+	// One unsupported metric can spoil its whole group. Isolate it once,
+	// only after another group has confirmed the endpoint works.
+	if len(rejected) == 1 && strings.Contains(rejected[0], ",") {
+		partial, _, readErr := readMetaInsightGroups(ctx, endpoint, query, strings.Split(rejected[0], ","))
+		if readErr != nil {
+			return metaInsightsResponse{}, readErr
+		}
+		combined.Data = append(combined.Data, partial.Data...)
+	}
 	return combined, nil
+}
+
+func readMetaInsightGroups(ctx context.Context, endpoint string, query url.Values, groups []string) (metaInsightsResponse, []string, error) {
+	var combined metaInsightsResponse
+	var rejected []string
+	for _, group := range groups {
+		item, itemErr := requestMetaInsights(ctx, endpoint, query, group)
+		if itemErr != nil {
+			if isMetaInsightParameterError(itemErr) {
+				rejected = append(rejected, group)
+				continue
+			}
+			return metaInsightsResponse{}, nil, itemErr
+		}
+		combined.Data = append(combined.Data, item.Data...)
+	}
+	return combined, rejected, nil
 }
 
 func requestMetaInsights(
 	ctx context.Context,
 	endpoint string,
-	accessToken string,
-	metrics []string,
-	period string,
+	query url.Values,
+	metrics string,
 ) (metaInsightsResponse, error) {
-	query := url.Values{
-		"metric":              {strings.Join(metrics, ",")},
-		oauthParamAccessToken: {accessToken},
+	query.Set("metric", metrics)
+	body, err := doMetaRequest(ctx, http.MethodGet, endpoint+"?"+query.Encode(), nil, nil)
+	var response metaInsightsResponse
+	if err == nil {
+		if err := json.Unmarshal(body, &response); err != nil {
+			return metaInsightsResponse{}, fmt.Errorf("decoding insights: %w", err)
+		}
+		err = metaGraphEmbeddedError(response.Error)
 	}
-	if period != "" {
-		query.Set("period", period)
-	}
-	body, err := DoRequest(ctx, http.MethodGet, endpoint+"?"+query.Encode(), nil, nil)
 	if err != nil {
 		if !isMetaInsightParameterError(err) {
 			// Graph often uses HTTP 400 for token, permission, and rate-limit
 			// failures. Preserve their recovery status for the analytics service.
-			err = normalizeMetaPublishError(err)
+			err = normalizeMetaAnalyticsError(err)
 		}
 		return metaInsightsResponse{}, err
 	}
-	var response metaInsightsResponse
-	if err := json.Unmarshal(body, &response); err != nil {
-		return metaInsightsResponse{}, fmt.Errorf("decoding insights: %w", err)
-	}
+	requested := strings.Split(metrics, ",")
+	response.Data = slices.DeleteFunc(response.Data, func(metric metaInsightMetric) bool {
+		return !slices.Contains(requested, metric.Name)
+	})
 	return response, nil
 }
 
@@ -351,18 +624,26 @@ func isMetaInsightParameterError(err error) bool {
 	// Invalid parameters use Graph code 100 without a subcode. Keep
 	// subcoded errors visible: code 100/subcode 33, for example, means the
 	// requested object is unavailable, not that this metric can be skipped.
-	return errors.As(err, &providerErr) && providerErr.StatusCode == http.StatusBadRequest && providerErr.Code == "100" && providerErr.Subcode == ""
+	return errors.As(err, &providerErr) && providerErr.StatusCode == http.StatusBadRequest && providerErr.Code == "100" && providerErr.Subcode == "" && providerErr.RetryAfter == 0
 }
 
 func addMetaInsights(target AnalyticsValues, response metaInsightsResponse) {
 	for _, item := range response.Data {
 		metric, supported := metaInsightMetricByName[item.Name]
-		if !supported {
+		if !supported && item.Name != "reels_skip_rate" {
 			continue
 		}
 		raw := item.TotalValue.Value
 		if len(raw) == 0 && len(item.Values) > 0 {
 			raw = item.Values[len(item.Values)-1].Value
+		}
+		if item.Name == "reels_skip_rate" {
+			// The endpoint returns a percentage, including fractional percentages.
+			v, err := strconv.ParseFloat(strings.Trim(string(raw), "\""), 64)
+			if err == nil && v >= 0 && v <= 100 {
+				target["skip_rate"] = int64(math.Round(v * 100))
+			}
+			continue
 		}
 		value, ok := analyticsInt(raw)
 		if !ok {

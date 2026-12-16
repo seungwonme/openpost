@@ -7511,7 +7511,7 @@ export interface components {
             scale?: number;
             source?: string;
             /** @enum {string} */
-            unit: "count" | "milliseconds" | "basis_points";
+            unit: "count" | "milliseconds" | "basis_points" | "usd_micros";
         };
         Angle: {
             approach: string;
@@ -21867,7 +21867,7 @@ export interface operations {
                 group_by?: "post" | "day" | "week" | "month" | "platform" | "account";
                 /** @description Table to export for csv and json. report follows group_by; xlsx always includes all tables. */
                 dataset?: "report" | "posts" | "daily" | "accounts";
-                /** @description Optional comma-separated post metric columns for posts and grouped reports. Defaults to every measured metric. Daily and accounts tables retain their fixed columns. */
+                /** @description Optional comma-separated post metric columns for posts and grouped reports. Defaults to every measured metric. Daily columns are fixed. Accounts include measured metrics, their metadata and collection issues regardless of this filter. */
                 metrics?: string;
             };
             header?: never;

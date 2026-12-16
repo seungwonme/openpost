@@ -483,17 +483,48 @@ func exportAccountsTable(accounts []AccountOverview, scope exportScope, location
 		Columns: []string{"Platform", "Account", "Status", "Followers", "Follower change", "Last synced"},
 		Rows:    [][]any{},
 	}
+	// Keep the six stable columns. Only accounts selected for this export
+	// may introduce extra metrics, even if the excluded account has data.
+	seen := make(map[string]bool)
+	var keys []string
 	for _, account := range accounts {
 		if !scope.includes(account.ID, account.Platform) {
 			continue
 		}
-		row := []any{account.Platform, account.Username, account.Status, exportMetricValue(account.Metrics, platform.MetricFollowers), nil, ""}
+		for key := range account.Metrics {
+			if key != platform.MetricFollowers && exportMetricKeyPattern.MatchString(key) && !seen[key] {
+				seen[key] = true
+				keys = append(keys, key)
+			}
+		}
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		table.Columns = append(table.Columns, ExportMetricLabel(key))
+	}
+	table.Columns = append(table.Columns, "Metric metadata (JSON)", "Collection issue")
+	for _, account := range accounts {
+		if !scope.includes(account.ID, account.Platform) {
+			continue
+		}
+		row := make([]any, 0, 6+len(keys)+2)
+		row = append(row, account.Platform, account.Username, account.Status, exportMetricValue(account.Metrics, platform.MetricFollowers), nil, "")
 		if account.FollowerDelta != nil {
 			row[4] = *account.FollowerDelta
 		}
 		if !account.LastSyncedAt.IsZero() {
 			row[5] = account.LastSyncedAt.In(location).Format("2006-01-02 15:04")
 		}
+		for _, key := range keys {
+			row = append(row, exportMetricValue(account.Metrics, key))
+		}
+		// Preserve the stored units, aggregation and reporting dates. The
+		// export filter's date range may differ from the provider's window.
+		metadata, err := encodeMetricMetadata(account.MetricMetadata)
+		if err != nil {
+			metadata = ""
+		}
+		row = append(row, metadata, account.ErrorCode)
 		table.Rows = append(table.Rows, row)
 	}
 	return table

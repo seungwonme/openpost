@@ -1364,7 +1364,7 @@
 						"type": "string"
 					},
 					"unit": {
-						"enum": ["count", "milliseconds", "basis_points"],
+						"enum": ["count", "milliseconds", "basis_points", "usd_micros"],
 						"type": "string"
 					}
 				},
@@ -32934,12 +32934,12 @@
 						}
 					},
 					{
-						"description": "Optional comma-separated post metric columns for posts and grouped reports. Defaults to every measured metric. Daily and accounts tables retain their fixed columns.",
+						"description": "Optional comma-separated post metric columns for posts and grouped reports. Defaults to every measured metric. Daily columns are fixed. Accounts include measured metrics, their metadata and collection issues regardless of this filter.",
 						"explode": false,
 						"in": "query",
 						"name": "metrics",
 						"schema": {
-							"description": "Optional comma-separated post metric columns for posts and grouped reports. Defaults to every measured metric. Daily and accounts tables retain their fixed columns.",
+							"description": "Optional comma-separated post metric columns for posts and grouped reports. Defaults to every measured metric. Daily columns are fixed. Accounts include measured metrics, their metadata and collection issues regardless of this filter.",
 							"type": "string"
 						}
 					}

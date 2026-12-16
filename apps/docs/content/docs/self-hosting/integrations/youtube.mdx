@@ -24,7 +24,7 @@ OpenPost connects a YouTube channel with Google OAuth and uploads one video per 
 
 4. Save the client and copy its **Client ID** and **Client Secret**. Keep the secret in your instance's secret store.
 
-OpenPost requests these scopes. Enter the full URLs in Google Auth Platform when configuring data access:
+OpenPost requests these scopes by default. Enter the full URLs in Google Auth Platform when configuring data access:
 
 ```text
 https://www.googleapis.com/auth/youtube.upload
@@ -37,6 +37,35 @@ The [YouTube Analytics API](https://developers.google.com/youtube/analytics/refe
 `youtube.force-ssl` covers channel and video reads, imports, playlists, thumbnails, captions, and comments, replies, and moderation, including Google's [comment moderation endpoint](https://developers.google.com/youtube/v3/docs/comments/setModerationStatus). OpenPost no longer requests `youtube` or `youtube.readonly`. Channels connected earlier keep working with the scopes they already hold. To grant a missing scope to an existing connection, add it in Google Auth Platform and reconnect the account; adding a scope in Google Cloud alone does not update an existing connection.
 
 Google documents [YouTube OAuth](https://developers.google.com/youtube/v3/guides/authentication) and the [web-server OAuth client flow](https://developers.google.com/identity/protocols/oauth2/web-server).
+
+## Thumbnail impressions and click-through rate
+
+The separate YouTube Reporting API provides daily thumbnail reports. Enable it in the Google project that owns the OAuth client. The ordinary analytics grant covers reach. Revenue access is optional.
+
+On a self-hosted server, an authorized operator can request the latest daily report for one channel using the OpenPost account ID.
+
+```sh
+openpost imported-analytics --workspace-id "$WORKSPACE_ID" --account-id "$SOCIAL_ACCOUNT_ID" --thumbnail-reach
+```
+
+This command only reads reports. If no job exists and the channel manager wants ongoing reports, run the same command with `--create-reach-job` in place of `--thumbnail-reach`. This can start daily report generation at Google. The first report may take time to appear. Check the read command again later. If creation times out, check the existing jobs before attempting another creation.
+
+## Optional revenue and advertising reports
+
+For channels in the YouTube Partner Program, you can enable [monetary reports](https://developers.google.com/youtube/analytics/channel_reports). This setting is off by default and affects new YouTube connections and reconnections on the instance. Review who can see Analytics in each Workspace before enabling it.
+
+1. In **Google Auth Platform → Data Access**, add `https://www.googleapis.com/auth/yt-analytics-monetary.readonly` and complete any verification Google requires.
+2. Set `OPENPOST_YOUTUBE_MONETARY_ANALYTICS_ENABLED=true` and restart OpenPost.
+3. Connect or reconnect the channel, grant the extra permission and enable **Analytics** for that account. Existing grants continue to collect ordinary analytics without revenue access.
+4. In **Analytics**, choose **Refresh data**. After collection, inspect the account and video measurements in `GET /api/v1/analytics?workspace_id=<workspace-id>` and their reporting periods in `metric_metadata`.
+
+OpenPost requests reports for the selected channel. Account reports cover the last 30 complete Pacific calendar days. Video reports start on the publication date and include the observation date in Pacific time. YouTube may still be processing the latest dates.
+
+OpenPost requests estimated total revenue, estimated ad and YouTube Premium revenue, gross ad revenue, ad impressions, monetized playbacks, CPM and playback-based CPM. Amounts and CPM use millionths of a US dollar (`usd_micros`). Divide by 1,000,000 for USD. CPM is an average per thousand impressions or monetized playbacks. Avoid adding the component estimates to total revenue.
+
+If YouTube denies access to monetary data or returns no measurements, ordinary reports still run separately. Missing fields mean unavailable data. A reported zero remains zero. When YouTube reports a rate limit or exhausted quota, OpenPost stops the collection and keeps the last successful snapshot until a later retry.
+
+To stop requesting monetary reports, disable the setting and restart OpenPost. This leaves Google grants and stored history in place.
 
 ## Save the app in OpenPost
 

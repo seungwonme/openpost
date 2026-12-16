@@ -131,6 +131,7 @@ var configTestEnvKeys = []string{
 	"OPENPOST_DISABLE_LINKEDIN_THREAD_REPLIES",
 	"OPENPOST_LINKEDIN_ORGANIZATIONS_ENABLED",
 	"OPENPOST_DISABLE_TIKTOK_DISPLAY_API",
+	"OPENPOST_YOUTUBE_MONETARY_ANALYTICS_ENABLED",
 	"THREADS_CLIENT_ID",
 	"THREADS_CLIENT_SECRET",
 	"THREADS_REDIRECT_URI",
@@ -191,6 +192,12 @@ func TestLoadTikTokDisplayAPIToggle(t *testing.T) {
 	t.Setenv("OPENPOST_DISABLE_TIKTOK_DISPLAY_API", "true")
 
 	require.True(t, Load().DisableTikTokDisplayAPI)
+}
+
+func TestLoadYouTubeMonetaryAnalytics(t *testing.T) {
+	require.False(t, Load().YouTubeMonetaryAnalytics)
+	t.Setenv("OPENPOST_YOUTUBE_MONETARY_ANALYTICS_ENABLED", "true")
+	require.True(t, Load().YouTubeMonetaryAnalytics)
 }
 
 func TestLoadMCPMode(t *testing.T) {

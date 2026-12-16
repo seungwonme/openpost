@@ -9,7 +9,7 @@
 <link rel="icon" type="image/svg+xml" href="/assets/brand/icon.svg">
 <link rel="icon" type="image/png" sizes="192x192" href="/assets/brand/pwa-192.png">
 <link rel="apple-touch-icon" href="/assets/brand/apple-touch-icon.png">
-<meta name="description" content="OpenPost at post.aidenahn.com is a self-hosted OpenPost instance operated by Aiden Ahn to publish his own content to Instagram, YouTube and TikTok. OpenPost 인스턴스 소개.">
+<meta name="description" content="Aiden Ahn runs Aiden OpenPost by invitation for publishing, comment management and analytics on Instagram, YouTube, TikTok, Threads and LinkedIn.">
 <style>
 :root{color-scheme:light dark;--bg:#fff;--fg:#1a1a1a;--muted:#4a4a4a;--link:#0b57d0;--rule:#d0d0d0}
 @media (prefers-color-scheme:dark){:root{--bg:#121212;--fg:#ececec;--muted:#b8b8b8;--link:#8ab4f8;--rule:#3a3a3a}}
@@ -20,6 +20,7 @@ h2{font-size:1.2rem;margin:2rem 0 .5rem}
 section.lang{margin-top:2.5rem;padding-top:1.5rem;border-top:1px solid var(--rule)}
 section.lang:first-of-type{border-top:0;padding-top:0;margin-top:1.5rem}
 a{color:var(--link)}
+code{overflow-wrap:anywhere}
 a:focus-visible{outline:2px solid currentColor;outline-offset:2px}
 .meta,nav{color:var(--muted)}
 ul,ol{padding-left:1.25rem}
@@ -32,27 +33,34 @@ ul,ol{padding-left:1.25rem}
 <section class="lang" id="ko" lang="ko">
 <h1>Aiden OpenPost 소개</h1>
 <p class="meta">post.aidenahn.com</p>
-<p><code>post.aidenahn.com</code>은 오픈소스 <a href="https://github.com/getopenpost/openpost">OpenPost</a>를 자체 호스팅한 인스턴스입니다. 안승원(Aiden Ahn)이 직접 운영하며, NomaDamas가 소유한 Instagram, YouTube, TikTok 계정에 자신의 콘텐츠를 게시하고 관리하는 데 씁니다. 일반에 공개된 서비스가 아니며, 운영자가 초대한 사람만 로그인할 수 있습니다.</p>
+<p>안승원(Aiden Ahn)이 <code>post.aidenahn.com</code>에서 오픈소스 <a href="https://github.com/getopenpost/openpost">OpenPost</a>를 직접 운영합니다. 운영자와 초대받은 사람만 로그인할 수 있습니다. 각자 관리 권한이 있는 NomaDamas 계정과 본인 계정에 콘텐츠를 게시하고 성과를 확인합니다.</p>
 
 <h2>무엇을 하나요</h2>
 <ul>
-<li>영상, 사진, 글을 한 번 작성해 Instagram, YouTube, TikTok에 게시하거나 예약합니다.</li>
-<li>Instagram 게시물에 달린 댓글과 YouTube 영상의 댓글을 한곳에서 읽고 답하거나 숨기고 삭제합니다.</li>
-<li>Instagram 댓글의 키워드에 따라 비공개 DM(비공개 답장)을 보내고, 받은 DM에 자동으로 답하거나 후속 DM을 보냅니다. STOP 등 수신 거부 요청은 기록하고 이후 자동 메시지를 보내지 않습니다.</li>
-<li>게시한 콘텐츠의 성과 지표를 확인합니다.</li>
+<li>플랫폼에 맞게 영상, 사진이나 글을 준비해 바로 게시하거나 예약합니다. 예약하면 브라우저를 닫아도 지정한 시각에 OpenPost가 전송합니다.</li>
+<li>계정별로 ‘받은 활동’을 켜면 OpenPost가 댓글과 답글을 주기적으로 가져옵니다. 수신함에서 댓글을 읽고 답하거나 플랫폼이 허용하는 범위에서 관리합니다.</li>
+<li>Instagram 댓글에 지정한 단어가 있으면 작성자에게 비공개로 답하거나, 받은 메시지에 자동으로 답하고 후속 메시지를 보내도록 설정할 수 있습니다. STOP 등 수신 거부 요청은 기록하고 해당 사용자에게 자동 메시지를 보내지 않습니다.</li>
+<li>분석을 켜면 OpenPost가 계정과 게시물의 성과 지표를 주기적으로 수집합니다.</li>
+<li>게시물 가져오기를 켜면 그때부터 플랫폼에서 직접 게시한 글을 읽기 전용 목록에 저장합니다. 운영자가 계정별로 과거 글 가져오기를 요청하면 플랫폼이 제공하는 이전 글과 이후 새 글을 가져옵니다. 사용자가 가져오기를 끈 계정은 이 요청으로 다시 켤 수 없습니다.</li>
 </ul>
 
 <h2>Google 계정 권한을 어디에 쓰나요</h2>
-<p>YouTube 채널을 연결할 때 Google이 아래 권한 승인을 요청합니다. 연결한 채널의 일만 하며, 사용자가 누른 동작만 실행합니다.</p>
+<p>YouTube 채널을 연결할 때 OpenPost가 Google에 요청하는 기본 권한은 세 가지입니다.</p>
 <ul>
-<li><code>youtube.upload</code>: 준비한 영상을 연결한 채널에 업로드합니다.</li>
-<li><code>youtube.force-ssl</code>: 영상의 댓글을 읽고, 답글을 달고, 숨기거나 삭제하며, 첫 댓글과 자막을 올립니다. 채널, 영상, 재생목록 정보를 읽어 화면에 표시하고 기존 게시물을 가져오며, 업로드한 영상을 재생목록에 넣고 썸네일을 설정합니다.</li>
-<li><code>yt-analytics.readonly</code>: 채널의 조회수와 반응 등 분석 보고서를 화면에 표시합니다.</li>
+<li><code>youtube.upload</code> 권한으로 준비한 영상을 연결한 채널에 업로드합니다.</li>
+<li><code>youtube.force-ssl</code> 권한으로 채널 프로필을 갱신하고 영상과 재생목록을 조회합니다. 영상을 목록에 가져오거나 재생목록에 추가하고, 썸네일과 자막을 올릴 수 있습니다. 첫 댓글을 쓰고 댓글을 읽거나 숨기고 답할 수 있으며, 연결한 채널이 직접 쓴 댓글만 삭제할 수 있습니다.</li>
+<li><code>yt-analytics.readonly</code> 권한으로 채널과 영상의 조회수, 시청 시간, 반응, 구독자 변동을 조회합니다. 운영자는 YouTube가 제공하는 유입 경로, 시청 유지율, 썸네일 노출수와 클릭률, 시청자 분포도 집계된 보고서로 볼 수 있습니다.</li>
 </ul>
+<p><strong>선택 권한</strong>인 <code>yt-analytics-monetary.readonly</code>는 운영자가 수익 보고 기능을 켠 경우에만 요청합니다. 수익 보고 대상 채널을 연결하거나 다시 연결할 때 이 권한을 승인해야 예상 수익과 광고 실적을 읽을 수 있습니다.</p>
 <p>Google API에서 받은 정보의 사용과 다른 앱으로의 전달은 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>(제한적 사용 요건 포함)를 준수합니다. 이 서비스는 YouTube API Services를 사용하며, YouTube 기능을 쓰면 <a href="https://www.youtube.com/t/terms">YouTube 서비스 약관</a>에 동의하는 것입니다. 자세한 처리 방식은 <a href="/privacy">개인정보처리방침</a>에 있습니다.</p>
 
 <h2>다른 플랫폼 권한</h2>
-<p>Instagram은 전문 계정의 게시, 댓글 관리, 메시지 송수신, 성과 지표 조회에 Meta 권한을 쓰고, TikTok은 영상과 사진 게시에 쓰입니다. 각 권한은 위 기능에만 사용합니다.</p>
+<ul>
+<li>Instagram 전문 계정에서는 게시, 댓글 관리, 메시지 송수신, 성과 분석에 Meta 권한을 사용합니다.</li>
+<li>TikTok에서는 영상과 사진을 게시하거나 앱에서 마무리할 수 있도록 보냅니다. Display API를 사용하도록 설정하고 필요한 권한을 받으면 공개 영상 목록과 계정 및 영상 지표를 읽습니다.</li>
+<li>Threads에서는 글을 게시하고 답글과 멘션을 관리하며 성과를 확인합니다.</li>
+<li>LinkedIn에서는 개인 프로필과 관리 권한이 있는 조직 페이지를 선택해 게시하고 댓글과 성과를 확인합니다. 개인 프로필에 이미 게시한 글을 가져오려면 별도의 읽기 권한이 필요합니다.</li>
+</ul>
 
 <h2>링크</h2>
 <ul>
@@ -67,27 +75,34 @@ ul,ol{padding-left:1.25rem}
 <section class="lang" id="en" lang="en">
 <h1>About OpenPost</h1>
 <p class="meta">post.aidenahn.com</p>
-<p><code>post.aidenahn.com</code> is a self-hosted instance of the open-source <a href="https://github.com/getopenpost/openpost">OpenPost</a> project. It is operated by Aiden Ahn (안승원) to publish and manage his own content on Instagram, YouTube and TikTok accounts owned by NomaDamas. It is not offered to the public; only people the operator invites can sign in.</p>
+<p>Aiden Ahn (안승원) hosts the open-source <a href="https://github.com/getopenpost/openpost">OpenPost</a> project at <code>post.aidenahn.com</code>. Only Aiden and the people he invites can sign in. They publish content and review results for their own accounts and the NomaDamas accounts they manage.</p>
 
 <h2>What it does</h2>
 <ul>
-<li>Write a video, photo or text post once, then publish or schedule it to Instagram, YouTube and TikTok.</li>
-<li>Read comments on Instagram posts and YouTube videos in one place, and reply to, hide or delete them.</li>
-<li>Send a private Instagram DM (private reply) based on keywords in a comment, and answer incoming DMs or send follow-ups automatically. STOP and similar opt-out requests are recorded and no further automated messages are sent.</li>
-<li>Review performance metrics of published content.</li>
+<li>Prepare a video, photo or text post for each platform. Publish it now or schedule it. OpenPost sends scheduled posts at the time you choose, even after you close your browser.</li>
+<li>Turn on inbox activity for an account to sync comments and replies periodically. Read, reply to and moderate comments in the inbox where the platform permits it.</li>
+<li>Set up private replies to Instagram comments containing a keyword, automatic replies to incoming messages and follow-ups. OpenPost records opt-out requests such as STOP and stops sending automated messages to those users.</li>
+<li>Turn on analytics to collect account and post metrics periodically.</li>
+<li>Enable imports to keep a read-only list of new posts you publish directly on a platform. An operator can request available history for one account. This also enables future imports unless you have turned imports off, in which case the request is refused.</li>
 </ul>
 
 <h2>How Google account permissions are used</h2>
-<p>When a YouTube channel is connected, Google asks you to approve the permissions below. They act only on the connected channel, and only for actions a signed-in user starts.</p>
+<p>When you connect a YouTube channel, OpenPost requests three Google permissions by default.</p>
 <ul>
-<li><code>youtube.upload</code>: upload a prepared video to the connected channel.</li>
-<li><code>youtube.force-ssl</code>: read comments on videos, post replies, hide or delete comments, and post a first comment and captions. Also read channel, video and playlist information to show it on screen and import existing posts, and add an uploaded video to a playlist and set its thumbnail.</li>
-<li><code>yt-analytics.readonly</code>: show the channel's analytics reports, such as views and engagement.</li>
+<li><code>youtube.upload</code> lets OpenPost upload a video you prepared to the connected channel.</li>
+<li><code>youtube.force-ssl</code> lets OpenPost refresh the channel profile, read video and playlist details, import video listings, add videos to playlists and upload thumbnails and captions. You can post a first comment, read, hide and reply to comments, and delete only comments written by the connected channel.</li>
+<li><code>yt-analytics.readonly</code> lets OpenPost show views, watch time, engagement and subscriber changes in channel and video reports. The operator can also request aggregate traffic sources, audience retention, thumbnail impressions and click-through rates, and viewer demographics where YouTube provides them.</li>
 </ul>
+<p><strong>Optional revenue reports</strong> require <code>yt-analytics-monetary.readonly</code>. OpenPost requests this permission only if the operator enables revenue reports. You must grant it when connecting or reconnecting an eligible channel before OpenPost can read estimated revenue and ad performance.</p>
 <p>The use and transfer of information received from Google APIs to any other app adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements. The Service uses YouTube API Services, and by using YouTube features you agree to be bound by the <a href="https://www.youtube.com/t/terms">YouTube Terms of Service</a>. The <a href="/privacy">Privacy Policy</a> describes how information is handled.</p>
 
 <h2>Other platform permissions</h2>
-<p>Instagram permissions from Meta are used to publish, manage comments, send and receive messages, and read performance metrics for the professional account. TikTok access is used to publish videos and photos. Each permission is used only for the functions above.</p>
+<ul>
+<li>Instagram permissions from Meta let you publish, moderate comments, send and receive messages and view analytics for a professional account.</li>
+<li>TikTok lets you publish videos and photos or send them to the app to finish posting. OpenPost reads your public video list and account and video metrics when the Display API is enabled and you grant the required permissions.</li>
+<li>Threads lets you publish posts, manage replies and mentions, and view performance metrics.</li>
+<li>LinkedIn lets you publish, manage comments and view analytics for your profile and the organization Pages you administer. Importing existing posts from your personal profile requires separate read access.</li>
+</ul>
 
 <h2>Links</h2>
 <ul>

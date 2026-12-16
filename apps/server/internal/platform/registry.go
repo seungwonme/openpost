@@ -30,6 +30,7 @@ type RegistryOptions struct {
 	EnableLinkedInMemberReads     bool
 	EnableLinkedInMemberAnalytics bool
 	DisableTikTokDisplayAPI       bool
+	YouTubeMonetaryAnalytics      bool
 }
 
 type RegistryEntry struct {
@@ -144,11 +145,13 @@ var appBuilders = map[string]appBuilder{
 		}
 		return NewTikTokAdapterWithCapabilities(app.ClientID, app.ClientSecret, app.RedirectURI, capabilities), nil
 	},
-	providerYouTube: func(app AppConfig, _ RegistryOptions) (Adapter, error) {
+	providerYouTube: func(app AppConfig, opts RegistryOptions) (Adapter, error) {
 		if strings.TrimSpace(app.ClientID) == "" {
 			return nil, fmt.Errorf("youtube provider app requires client_id")
 		}
-		return NewYouTubeAdapter(app.ClientID, app.ClientSecret, app.RedirectURI), nil
+		adapter := NewYouTubeAdapter(app.ClientID, app.ClientSecret, app.RedirectURI)
+		adapter.monetaryAnalytics = opts.YouTubeMonetaryAnalytics
+		return adapter, nil
 	},
 }
 
@@ -269,14 +272,7 @@ func AppConfigMergeKey(app AppConfig) string {
 func AccountProviderKey(provider, instanceURL, capabilityStateJSON string) string {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == providerInstagram {
-		state := map[string]string{}
-		_ = json.Unmarshal([]byte(capabilityStateJSON), &state)
-		if state["connection_type"] == ConnectionModeInstagramLogin {
-			return provider + ":" + ConnectionModeInstagramLogin
-		}
-		if state["connection_type"] == ConnectionModeUnifiedLogin {
-			return InstagramUnifiedProviderKey
-		}
+		return instagramAccountProviderKey(capabilityStateJSON)
 	}
 	if provider == providerMastodon || provider == providerPixelfed {
 		return provider + ":" + strings.TrimRight(strings.TrimSpace(instanceURL), "/")
@@ -304,6 +300,18 @@ func AccountProviderKey(provider, instanceURL, capabilityStateJSON string) strin
 		}
 	}
 	return provider
+}
+
+func instagramAccountProviderKey(capabilityStateJSON string) string {
+	state := map[string]string{}
+	_ = json.Unmarshal([]byte(capabilityStateJSON), &state)
+	if state["connection_type"] == ConnectionModeInstagramLogin {
+		return providerInstagram + ":" + ConnectionModeInstagramLogin
+	}
+	if state["connection_type"] == ConnectionModeUnifiedLogin {
+		return InstagramUnifiedProviderKey
+	}
+	return providerInstagram
 }
 
 func NormalizeAppConfig(app AppConfig) AppConfig {

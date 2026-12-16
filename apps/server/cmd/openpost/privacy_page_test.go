@@ -5,12 +5,30 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 
+	"github.com/PuerkitoBio/goquery"
 	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/require"
 )
+
+// Check each translation separately so an English disclosure cannot cover a
+// missing Korean one (or vice versa) in the same HTTP response.
+func requirePlatformDisclosures(t *testing.T, body string) *goquery.Document {
+	t.Helper()
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
+	require.NoError(t, err)
+	for _, lang := range []string{"ko", "en"} {
+		section := doc.Find("section[lang=" + lang + "]")
+		require.Equal(t, 1, section.Length(), lang)
+		for _, platform := range []string{"YouTube", "Instagram", "Threads", "LinkedIn", "TikTok"} {
+			require.Contains(t, section.Text(), platform, lang)
+		}
+	}
+	return doc
+}
 
 // The privacy page is a static file that the SPA handler serves ahead of the
 // SPA fallback, so crawlers get the policy text without running JavaScript.
@@ -32,10 +50,19 @@ func TestPrivacyPageServedAsStaticHTML(t *testing.T) {
 
 		require.Equal(t, http.StatusOK, rec.Code, target)
 		body := rec.Body.String()
+		doc := requirePlatformDisclosures(t, body)
+		require.Contains(t, doc.Find("section[lang=ko]").Text(), "작성자의 채널 ID")
+		require.Contains(t, doc.Find("section[lang=en]").Text(), "author's channel ID")
+		for _, lang := range []string{"ko", "en"} {
+			text := doc.Find("section[lang=" + lang + "]").Text()
+			require.Contains(t, text, "yt-analytics-monetary.readonly", lang)
+			require.Contains(t, text, "Display API", lang)
+		}
 		for _, want := range []string{
 			`lang="ko"`,
 			`lang="en"`,
 			`id="data-deletion"`,
+			`id="data-deletion-en"`,
 			"Google API Services User Data Policy",
 			"https://myaccount.google.com/permissions",
 			"https://www.aidenahn.com/about",
@@ -85,6 +112,7 @@ func TestTermsPageAndTikTokVerificationFile(t *testing.T) {
 	e.ServeHTTP(termsRec, termsReq)
 	require.Equal(t, http.StatusOK, termsRec.Code)
 	body := termsRec.Body.String()
+	requirePlatformDisclosures(t, body)
 	for _, want := range []string{`lang="ko"`, `lang="en"`, `href="/privacy"`, "2026-11-08", "https://www.aidenahn.com/about"} {
 		require.Contains(t, body, want)
 	}
@@ -127,6 +155,23 @@ func TestAboutPageServedAsStaticHTML(t *testing.T) {
 
 		require.Equal(t, http.StatusOK, rec.Code, target)
 		body := rec.Body.String()
+		doc := requirePlatformDisclosures(t, body)
+		for _, lang := range []string{"ko", "en"} {
+			section := doc.Find("section[lang=" + lang + "]")
+			defaultScopes := section.Find("li code").Map(func(_ int, code *goquery.Selection) string {
+				return code.Text()
+			})
+			require.ElementsMatch(t, []string{"youtube.upload", "youtube.force-ssl", "yt-analytics.readonly"}, defaultScopes, lang)
+			optional := section.Find("p:contains('yt-analytics-monetary.readonly')")
+			require.Equal(t, 1, optional.Length(), lang)
+			if lang == "ko" {
+				require.Contains(t, optional.Text(), "선택")
+				require.Contains(t, optional.Text(), "승인")
+			} else {
+				require.Contains(t, optional.Text(), "Optional")
+				require.Contains(t, optional.Text(), "grant")
+			}
+		}
 		for _, want := range []string{
 			"<title>Aiden OpenPost 소개 / About Aiden OpenPost | post.aidenahn.com</title>",
 			`lang="ko"`,
@@ -136,9 +181,6 @@ func TestAboutPageServedAsStaticHTML(t *testing.T) {
 			`href="/"`,
 			"https://github.com/getopenpost/openpost",
 			"https://www.aidenahn.com/about",
-			"youtube.upload",
-			"youtube.force-ssl",
-			"yt-analytics.readonly",
 			"Google API Services User Data Policy",
 		} {
 			require.Contains(t, body, want, target)

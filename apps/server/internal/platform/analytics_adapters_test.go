@@ -43,9 +43,9 @@ func TestAnalyticsAdaptersNormalizeProviderMetrics(t *testing.T) {
 		case req.URL.Host == "open.tiktokapis.com":
 			body = `{"data":{"videos":[{"like_count":6,"comment_count":2,"share_count":1,"view_count":90}]},"error":{"code":"ok"}}`
 		case req.URL.Host == "www.googleapis.com" && strings.Contains(req.URL.Path, "/channels"):
-			body = `{"items":[{"statistics":{"subscriberCount":"66","videoCount":"7","viewCount":"900"}}]}`
+			body = `{"items":[{"id":"channel","statistics":{"subscriberCount":"66","videoCount":"7","viewCount":"900"}}]}`
 		case req.URL.Host == "www.googleapis.com" && strings.Contains(req.URL.Path, "/videos"):
-			body = `{"items":[{"statistics":{"viewCount":"120","likeCount":"10","commentCount":"3"}}]}`
+			body = `{"items":[{"id":"video","snippet":{"channelId":"channel"},"statistics":{"viewCount":"120","likeCount":"10","commentCount":"3"}}]}`
 		}
 		return &http.Response{
 			StatusCode: http.StatusOK,
@@ -115,7 +115,7 @@ func TestAnalyticsAdaptersNormalizeProviderMetrics(t *testing.T) {
 	account, err = youtube.FetchAccountAnalytics(ctx, "token", AccountAnalyticsRequest{AccountID: "channel"})
 	require.NoError(t, err)
 	require.Equal(t, int64(66), account[MetricFollowers])
-	content, err = youtube.FetchContentAnalytics(ctx, "token", ContentAnalyticsRequest{ExternalIDs: []string{"video"}})
+	content, err = youtube.FetchContentAnalytics(ctx, "token", ContentAnalyticsRequest{AccountID: "channel", ExternalIDs: []string{"video"}})
 	require.NoError(t, err)
 	require.Equal(t, int64(120), content[MetricViews])
 

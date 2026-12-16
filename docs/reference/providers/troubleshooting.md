@@ -110,8 +110,10 @@ OpenPost saves the error type, status, safe error code, next retry time, and the
 
 ## YouTube
 
-- Enable YouTube Data API v3 in the Google Cloud project.
-- OpenPost requests `youtube.upload`, `youtube.force-ssl`, and `yt-analytics.readonly`. Channels connected earlier may also hold `youtube` and `youtube.readonly`, which OpenPost still accepts. Google profile and email scopes are not required. Comments, replies, and moderation need `youtube.force-ssl`; reconnect the channel after adding or approving scopes.
+- Enable YouTube Data API v3 in the Google Cloud project. Enable the YouTube Analytics API for reports.
+- OpenPost requests `youtube.upload`, `youtube.force-ssl`, and `yt-analytics.readonly` by default. Channels connected earlier may also hold `youtube` and `youtube.readonly`, which OpenPost still accepts. Google profile and email scopes are not required. Comments, replies, and moderation need `youtube.force-ssl`. Reconnect the channel after adding or approving scopes.
+- For missing revenue, check YouTube Partner Program eligibility, the `OPENPOST_YOUTUBE_MONETARY_ANALYTICS_ENABLED` setting and the optional `yt-analytics-monetary.readonly` grant. Reconnect the selected channel after enabling revenue. A monetary permission denial leaves ordinary reports available.
+- A rate limit or exhausted quota stops collection until a later retry. Check the last successful update and the next sync time before requesting another refresh.
 - `google account has no YouTube channels` means the authenticated Google account has no eligible channel available to the OAuth app.
 - `invalidTitle` usually means the first non-empty line of the post or YouTube variant is invalid for a video title.
 - Uploads are private by default and support one video attachment in the current adapter.
