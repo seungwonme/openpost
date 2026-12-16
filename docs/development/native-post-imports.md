@@ -18,6 +18,20 @@ Use the OpenPost account ID. The command checks the account, configured reader a
 
 Repeating the command during the same activation preserves the cursor, read budget and retry deadlines. Disabling imports cancels the history request. An ordinary reactivation starts future-only again and retains any outstanding provider rate limit. The activation watermark stays in place during a history pass, and rotating the checkpoint ID fences earlier workers.
 
+### Recheck a Threads import
+
+The Threads reader checks both `media_type=REPOST_FACADE` and `reposted_post`. A photo or a video can have an empty caption. A missing counter alone gives no information about authorship.
+
+An operator can request a fresh pass when a Threads account has completed its history import and has no pending job, unfinished page or error.
+
+```sh
+openpost imported-analytics --workspace-id "$WORKSPACE_ID" --account-id "$SOCIAL_ACCOUNT_ID" --recheck-threads-reposts
+```
+
+The worker reads the account's available history under the current grant and remaining daily budget. It can import missing originals and counts each observed original in `initial_items_seen`, including existing ones. Use the library for unique totals. A confirmed repost ID changes the matching stored row's origin to `repost` in the page transaction. Its record and any previous measurements remain stored. The library, analytics totals and subsequent metric reads include only external originals. Unconfirmed records keep their prior classification. Wait for both `history_phase` and `status` to return to `complete` before checking the result.
+
+### Retention and read limits
+
 YouTube data freshness depends on the most recent provider observation. Its 22-day cache limit applies even when the original video was published years ago. If the current cursor reaches that age, the worker or retention sweep retires it, marks pending history as `expired` and allows only incremental imports. Repeating the command during the same activation leaves that phase intact.
 
 Each job reads at most five pages. The default budget is ten provider requests per UTC day per account. A reader using multiple requests implements `NativePostReadEstimator`; YouTube reserves three reads for the first page and two for subsequent pages. Persist the reservation before provider I/O. A timeout or crash does not restore it. Keep unfinished cursors across page or budget limits. Never advance the successful watermark merely because the initial library reached 250 items.

@@ -142,3 +142,33 @@ func TestApprovedLinkedInMemberImportsRequestTheirReadPermission(t *testing.T) {
 		require.Equal(t, enabled, support.Supported)
 	}
 }
+
+func TestThreadsSkipsRepostsWithoutNestedOriginal(t *testing.T) {
+	original := httpClient
+	t.Cleanup(func() { httpClient = original })
+	var fields string
+	httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		fields = r.URL.Query().Get("fields")
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{
+			"data":[
+				{"id":"image","owner":{"id":"42"},"media_type":"IMAGE","timestamp":"2026-10-03T12:00:00+0000"},
+				{"id":"quote","media_type":"TEXT_POST","is_quote_post":true,"timestamp":"2026-10-03T12:01:00+0000"},
+				{"id":"facade","owner":{"id":"42"},"media_type":"REPOST_FACADE","timestamp":"2026-10-03T12:02:00+0000"},
+				{"id":"legacy","reposted_post":{"id":"image"},"timestamp":"2026-10-03T12:03:00+0000"},
+				{"id":"foreign","owner":{"id":"43"},"media_type":"REPOST_FACADE","timestamp":"2026-10-03T12:04:00+0000"},
+				{"id":" ","media_type":"REPOST_FACADE","timestamp":"2026-10-03T12:05:00+0000"}
+			],
+			"paging":{"cursors":{"after":"more"},"next":"https://graph.threads.net/next"}
+		}`))}, nil
+	})}
+	reader, ok := NewNativePostReader("threads", "")
+	require.True(t, ok)
+	page, err := reader.ListNativePosts(t.Context(), "token", NativePostRequest{AccountID: "42"})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 2)
+	require.Equal(t, "image", page.Items[0].ProviderPostID)
+	require.Equal(t, "quote", page.Items[1].ProviderPostID)
+	require.Contains(t, strings.Split(fields, ","), "media_type")
+	require.Equal(t, "more", page.NextCursor)
+	require.Equal(t, []string{"facade", "legacy"}, page.RepostIDs)
+}

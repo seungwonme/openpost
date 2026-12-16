@@ -28,7 +28,7 @@ func TestImportedAnalyticsCommand(t *testing.T) {
 	const cursor = "58635d6e-a76d-465b-b898-f11692afe28e"
 	const command = "imported-analytics --workspace-id " + workspace + " --account-id " + account
 
-	for _, input := range []string{"", "--limit 2 --after " + cursor, "--store-report", "--enable-history", "--account-insights", "--thumbnail-reach", "--create-reach-job", "--retention", "--retention --after " + cursor} {
+	for _, input := range []string{"", "--limit 2 --after " + cursor, "--store-report", "--enable-history", "--recheck-threads-reposts", "--account-insights", "--thumbnail-reach", "--create-reach-job", "--retention", "--retention --after " + cursor} {
 		parsed, err := parseProcessCommand(strings.Fields(command + " " + input))
 		require.NoError(t, err)
 		require.Equal(t, processRoleMaintenance, parsed.role)
@@ -38,6 +38,7 @@ func TestImportedAnalyticsCommand(t *testing.T) {
 		require.Equal(t, workspace, options.WorkspaceID)
 		require.Equal(t, account, options.AccountID)
 		require.Equal(t, input == "--enable-history", options.enableHistory)
+		require.Equal(t, input == "--recheck-threads-reposts", options.recheckReposts)
 		require.Equal(t, input == "--store-report", options.storeReport)
 		require.Equal(t, input == "--account-insights", options.AccountInsights)
 		require.Equal(t, input == "--thumbnail-reach", options.ThumbnailReach)
@@ -64,6 +65,8 @@ func TestImportedAnalyticsCommand(t *testing.T) {
 		command + " --store-report --enable-history", command + " --store-report --account-insights", command + " --store-report --create-reach-job",
 		command + " --store-report --limit 1", command + " --store-report --after " + cursor, command + " --store-report=false",
 		command + " --after invalid", command + " --after=", command + " --limit 0", command + " --limit 11",
+		command + " --recheck-threads-reposts=false", command + " --recheck-threads-reposts --limit 2",
+		command + " --recheck-threads-reposts --enable-history", command + " --recheck-threads-reposts --store-report",
 		command + " --enable-history --limit 1", command + " --account-insights --after " + cursor,
 		command + " --enable-history --account-insights", command + " --enable-history=false",
 		command + " --retention --limit 1", command + " --retention --enable-history",
