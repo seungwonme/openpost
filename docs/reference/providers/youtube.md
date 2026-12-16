@@ -6,17 +6,15 @@ YouTube supports Shorts and long-form video uploads. It uses Google OAuth, asks 
 
 ## Requirements
 
-- Google Cloud OAuth app with the YouTube Data API v3 enabled
+- Google Cloud OAuth app with the YouTube Data API v3 enabled. Enable the YouTube Analytics API to collect reports.
 - OAuth redirect URL:
 
 ```text
 https://your-domain.com/api/v1/accounts/youtube/callback
 ```
 
-- OAuth scopes:
-  - `https://www.googleapis.com/auth/youtube.upload`
-  - `https://www.googleapis.com/auth/youtube.force-ssl`
-  - `https://www.googleapis.com/auth/yt-analytics.readonly`
+- Default OAuth scopes are `https://www.googleapis.com/auth/youtube.upload`, `https://www.googleapis.com/auth/youtube.force-ssl` and `https://www.googleapis.com/auth/yt-analytics.readonly`.
+- Optional revenue and ad reports require `https://www.googleapis.com/auth/yt-analytics-monetary.readonly` and a channel in the YouTube Partner Program.
 - One video attachment on the OpenPost post or YouTube-specific variant
 
 ## Configuration
@@ -56,7 +54,13 @@ If `redirect_uri` is omitted, OpenPost derives it from `OPENPOST_APP_URL`.
 
 Analytics is an optional feature per connected YouTube channel. It starts off for a new account. Enable it after connection or in Account details. OpenPost keeps Data API channel and video counters labeled as lifetime values. Separate, date-bounded YouTube Analytics reports collect views, watch time, average view duration, average viewed percentage, subscriber gains and losses, likes, comments, and shares when Google returns those columns. Accounts connected before the `yt-analytics.readonly` scope was added must reconnect. Disabling Analytics stops future YouTube analytics collection without deleting stored metrics or revoking authorization.
 
-Direct messages, Comments and replies, and Analytics are optional and per connected account. Disabling a feature stops future provider reads and writes without deleting history or revoking provider authorization. Availability depends on provider support, required scopes, and plan access as distinct facts.
+Access to Analytics and Comments and replies depends on the channel's granted scopes, provider support and plan access. Enabling a feature for one channel leaves other channels unchanged.
+
+OpenPost uses the selected YouTube channel ID for activity and monetary reports. Account reports cover the previous 30 complete days in Pacific time. Video reports cover the publication date through the date of collection in Pacific time. Recent measurements may be incomplete.
+
+Revenue collection is off by default. Add the optional scope to Google Auth Platform, complete any required verification, set `OPENPOST_YOUTUBE_MONETARY_ANALYTICS_ENABLED=true` and restart OpenPost. Reconnect the channel to grant the extra permission. Channels that grant only the original scopes can continue collecting ordinary analytics.
+
+After a refresh, check `GET /api/v1/analytics?workspace_id=<workspace-id>`. The API records estimated total, advertising and Premium revenue, gross advertising revenue and both CPM averages in millionths of a US dollar (`usd_micros`). Ad impressions and monetized playbacks are counts. Use `metric_metadata` to check the period and unit. Missing revenue means no measurement was available.
 
 ## Troubleshooting
 

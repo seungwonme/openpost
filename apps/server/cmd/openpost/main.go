@@ -134,7 +134,11 @@ func main() {
 		return
 	}
 
-	runtimeLogger := operationallogging.New(os.Stdout, "openpost", runningBuildRevision())
+	logOutput := os.Stdout
+	if len(os.Args) > 1 && os.Args[1] == "imported-analytics" {
+		logOutput = os.Stderr // Reserve stdout for the private JSON report.
+	}
+	runtimeLogger := operationallogging.New(logOutput, "openpost", runningBuildRevision())
 	log.SetFlags(0)
 	log.SetOutput(runtimeLogger.LegacyWriter())
 
@@ -236,6 +240,14 @@ func main() {
 	instanceSettingsService.CaptureRuntime(cfg)
 	if err := cfg.ValidateRuntime(); err != nil {
 		fatalWithDiagnostics(diagnosticsReporter, err)
+	}
+	if command.importedReport != nil {
+		err := runImportedReport(db, cfg, tokenEncryptor, *command.importedReport, os.Stdout)
+		closeDatabase()
+		if err != nil {
+			fatalWithDiagnostics(diagnosticsReporter, err)
+		}
+		return
 	}
 	telemetryRecorder, err := telemetry.New(telemetry.Config{
 		Enabled:         cfg.TelemetryEnabled,
@@ -519,14 +531,7 @@ func main() {
 			cancelConfigure()
 		}
 	}
-	providers, providerEntries, err := platform.BuildAdapterRegistry(providerAppConfigs, platform.RegistryOptions{
-		LinkedInAuthMode:              cfg.LinkedInAuthMode,
-		DisableLinkedInThreadReplies:  cfg.DisableLinkedInThreadReplies,
-		EnableLinkedInOrganizations:   cfg.EnableLinkedInOrganizations,
-		EnableLinkedInMemberReads:     cfg.EnableLinkedInMemberReads,
-		EnableLinkedInMemberAnalytics: cfg.EnableLinkedInMemberAnalytics,
-		DisableTikTokDisplayAPI:       cfg.DisableTikTokDisplayAPI,
-	})
+	providers, providerEntries, err := platform.BuildAdapterRegistry(providerAppConfigs, runtimeRegistryOptions(cfg))
 	if err != nil {
 		fatalfWithDiagnostics(diagnosticsReporter, "failed to build provider app registry: %v", err)
 	}
@@ -600,7 +605,7 @@ func main() {
 	analyticsService.SetCursorSigningKey(cfg.JWTSecret)
 	analyticsService.SetUsage(usageService)
 	analyticsService.SetProviderReadiness(providerReadinessService)
-	if telegramConnectionService != nil {
+	if telegramConnectionService != nil && !readProviderDisabled(cfg.DisabledProviders, capabilities.ProviderTelegram) {
 		analyticsService.SetExternalSource(capabilities.ProviderTelegram, telegramConnectionService)
 	}
 	repostService := repostservice.NewService(db, tokenManager)
@@ -608,6 +613,7 @@ func main() {
 	repostService.SetEntitlement(entitlementService)
 	growthService := growthservice.NewService(db, tokenManager, telemetryRecorder)
 	postImportService := postimportservice.NewService(db, tokenManager)
+	registerReadProvider := newReadProviderRegistrar(cfg.DisabledProviders, analyticsService, postImportService)
 	notificationService := notifications.NewService(db, notifications.Options{
 		EmailDelivery: authMailSender, Encryptor: tokenEncryptor, PublicURL: cfg.PublicURL,
 	})
@@ -649,8 +655,7 @@ func main() {
 		tokenManager.SetProvider(name, adapter)
 		publishSvc.SetProvider(name, adapter)
 		youtubeProfileService.SetProvider(name, adapter)
-		analyticsService.SetProvider(name, adapter)
-		postImportService.SetProvider(name, adapter)
+		registerReadProvider(name, adapter)
 		if engagementAdapter, ok := adapter.(platform.EngagementAdapter); ok {
 			engagementService.SetProvider(name, engagementAdapter)
 		}
@@ -1049,9 +1054,8 @@ func main() {
 		ProviderRegistrars: []func(string, platform.Adapter){
 			tokenManager.SetProvider,
 			func(name string, adapter platform.Adapter) { publishSvc.SetProvider(name, adapter) },
-			analyticsService.SetProvider,
+			registerReadProvider,
 			youtubeProfileService.SetProvider,
-			postImportService.SetProvider,
 			func(name string, adapter platform.Adapter) {
 				if engagementAdapter, ok := adapter.(platform.EngagementAdapter); ok {
 					engagementService.SetProvider(name, engagementAdapter)

@@ -37,7 +37,7 @@ type ExportAnalyticsInput struct {
 	Timezone    string `query:"timezone" default:"UTC" doc:"IANA timezone used for publish times and day, week and month grouping"`
 	GroupBy     string `query:"group_by" default:"post" enum:"post,day,week,month,platform,account" doc:"Row grouping for the report"`
 	Dataset     string `query:"dataset" default:"report" enum:"report,posts,daily,accounts" doc:"Table to export for csv and json. report follows group_by; xlsx always includes all tables."`
-	Metrics     string `query:"metrics" doc:"Optional comma-separated post metric columns for posts and grouped reports. Defaults to every measured metric. Daily and accounts tables retain their fixed columns."`
+	Metrics     string `query:"metrics" doc:"Optional comma-separated post metric columns for posts and grouped reports. Defaults to every measured metric. Daily columns are fixed. Accounts include measured metrics, their metadata and collection issues regardless of this filter."`
 }
 
 type ExportAnalyticsOutput struct {

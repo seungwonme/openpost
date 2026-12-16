@@ -48,6 +48,14 @@ Meta's [Threads API documentation](https://developers.facebook.com/docs/threads/
 2. Publish a short text post. Confirm its status in OpenPost and open it on Threads.
 3. If you need media, publish one image next. Meta fetches media from your public HTTPS address. Test carousels and other features separately. Optional Comments and replies and Analytics start disabled per account; location tagging requires its own granted permission.
 
+## Check analytics access
+
+Grant `threads_manage_insights` and turn on **Analytics** for the account. Reconnect if you added the permission after signing in.
+
+OpenPost reads the current follower count separately from the 30-day account report. The report includes profile views, likes, top-level replies, reposts, quotes, and link clicks when available. OpenPost adds up daily profile views and clicks across links. It omits the link addresses from analytics.
+
+Post views measure how often Threads displayed or played a post. They stay separate from profile views. If Threads omits a metric, OpenPost leaves it blank.
+
 ## Troubleshoot
 
 | Problem                                         | Check                                                                                                                                           |

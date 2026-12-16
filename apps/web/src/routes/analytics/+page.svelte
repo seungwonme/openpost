@@ -582,6 +582,14 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 
 	function semanticMetricValue(item: AnalyticsContent, key: string, value: number) {
 		const unit = item.measurements?.[key]?.metadata.unit ?? item.metric_metadata?.[key]?.unit;
+		if (unit === 'usd_micros') {
+			return new Intl.NumberFormat(getLocaleTag(), {
+				style: 'currency',
+				currency: 'USD',
+				currencyDisplay: 'code',
+				maximumFractionDigits: 6
+			}).format(value / 1_000_000);
+		}
 		if (unit === 'basis_points') {
 			return new Intl.NumberFormat(getLocaleTag(), {
 				style: 'percent',
@@ -613,6 +621,8 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 
 	function metricUnit(metadata: AnalyticsMetricMetadata | undefined) {
 		switch (metadata?.unit) {
+			case 'usd_micros':
+				return 'USD';
 			case 'milliseconds':
 				return m.analytics_evidence_milliseconds();
 			case 'basis_points':

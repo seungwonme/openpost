@@ -33,9 +33,10 @@ const (
 )
 
 type YouTubeAdapter struct {
-	clientID     string
-	clientSecret string
-	redirectURI  string
+	clientID          string
+	clientSecret      string
+	redirectURI       string
+	monetaryAnalytics bool
 }
 
 func NewYouTubeAdapter(clientID, clientSecret, redirectURI string) *YouTubeAdapter {
@@ -59,7 +60,7 @@ func (y *YouTubeAdapter) GenerateAuthURL(state string) (string, map[string]strin
 	params.Set(oauthParamClientID, y.clientID)
 	params.Set(oauthParamRedirectURI, y.redirectURI)
 	params.Set("response_type", oauthResponseType)
-	params.Set("scope", strings.Join(youtubeScopes(), " "))
+	params.Set("scope", strings.Join(y.oauthScopes(), " "))
 	params.Set("state", state)
 	params.Set("access_type", "offline")
 	params.Set("prompt", "consent")
@@ -1422,18 +1423,18 @@ func youtubeSubscriberDescription(count string) string {
 	return count + " subscribers"
 }
 
-// youtubeScopes is the minimum set Google's sensitive-scope verification
-// accepts. youtube.force-ssl is listed for every Data API method OpenPost calls
-// (including list reads, playlist inserts, thumbnails and captions), and
-// yt-analytics.readonly is required by the Analytics reports endpoint. The
-// broader youtube and youtube.readonly scopes are no longer requested, but
-// accounts connected earlier still hold them and keep working.
-func youtubeScopes() []string {
-	return []string{
+// Revenue access is optional. Keep the original scopes for non-monetized
+// channels and when a user declines just the monetary permission.
+func (y *YouTubeAdapter) oauthScopes() []string {
+	scopes := []string{
 		"https://www.googleapis.com/auth/youtube.upload",
 		youtubeCommentScope,
 		youtubeAnalyticsReadScope,
 	}
+	if y.monetaryAnalytics {
+		scopes = append(scopes, youtubeMonetaryReadScope)
+	}
+	return scopes
 }
 
 func bearerHeaders(accessToken string) map[string]string {

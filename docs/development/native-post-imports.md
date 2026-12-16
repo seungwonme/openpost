@@ -6,11 +6,23 @@ Register import adapters alongside publishing adapters through `SetProvider`, in
 
 ## Persistence and recovery
 
-Activation records the current time. Re-enabling moves that floor and retains existing library rows. Every stored item must have an external origin and a publication time strictly after that floor. A completed cycle overlaps its previous start by one minute, clamped to activation. A resumed cycle retains its original start so the next cycle revisits posts created while it was catching up.
+Activation through workspace settings or the HTTP API records the current time and imports external posts published strictly after that point. Re-enabling moves that floor and retains existing library rows. A completed cycle overlaps its previous start by one minute, clamped to activation. A resumed cycle retains its original start so the next cycle revisits posts created while it was catching up.
+
+On a self-hosted instance, an operator can request one pass over the history that the provider makes available for a connected account. For an account that has never imported posts, this also enables ongoing daily imports. If a workspace member has disabled imports, the command refuses the request. A workspace member must first re-enable imports in the account settings.
+
+```sh
+openpost imported-analytics --workspace-id "$WORKSPACE_ID" --account-id "$SOCIAL_ACCOUNT_ID" --enable-history
+```
+
+Use the OpenPost account ID. The command checks the account, configured reader and grant, then schedules work. The worker reads the provider. An empty `history_phase` means ordinary imports. A `queued` pass waits for an unfinished incremental cursor. During `running` the reader omits the lower publication-date bound. After it exhausts the cursor, `complete` restores incremental reads from the start of the pass. Check the provider's separate `status` for partial coverage. Only posts with a known publication date are eligible.
+
+Repeating the command during the same activation preserves the cursor, read budget and retry deadlines. Disabling imports cancels the history request. An ordinary reactivation starts future-only again and retains any outstanding provider rate limit. The activation watermark stays in place during a history pass, and rotating the checkpoint ID fences earlier workers.
+
+YouTube data freshness depends on the most recent provider observation. Its 22-day cache limit applies even when the original video was published years ago. If the current cursor reaches that age, the worker or retention sweep retires it, marks pending history as `expired` and allows only incremental imports. Repeating the command during the same activation leaves that phase intact.
 
 Each job reads at most five pages. The default budget is ten provider requests per UTC day per account. A reader using multiple requests implements `NativePostReadEstimator`; YouTube reserves three reads for the first page and two for subsequent pages. Persist the reservation before provider I/O. A timeout or crash does not restore it. Keep unfinished cursors across page or budget limits. Never advance the successful watermark merely because the initial library reached 250 items.
 
-Page rows and their checkpoint commit together. Conditional checkpoint updates require the same activation watermark and enabled choice. A response from a disabled or reactivated cycle cannot restore the old choice or import rows. Database job deduplication owns concurrent execution.
+Page rows and their checkpoint commit together. The last page includes the success time and completed phase in the same transaction. Conditional checkpoint updates require the same identity, activation watermark and enabled choice. A response from a disabled or reactivated cycle cannot restore the old choice or import rows. Database job deduplication owns concurrent execution.
 
 Exclude authored provider IDs from renditions, rendition segments and provider deliveries. Legacy Bluesky URI/CID JSON receipts compare through their URI. Imported rows are unique per account and provider ID. Repeated reads update the observation time without creating an editable Publication, downloading media or dispatching automation.
 

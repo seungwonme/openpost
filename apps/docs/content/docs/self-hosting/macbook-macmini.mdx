@@ -57,7 +57,7 @@ curl -fsS http://127.0.0.1:18080/api/v1/ready
 The response must report `"status":"ready"` and `"database":"ok"`.
 
 When developing from source, use the pinned repository toolchain described in
-[Development setup](/development/setup). A source checkout and a published
+[Development setup](https://github.com/seungwonme/openpost/blob/main/docs/development/setup.md). A source checkout and a published
 image are different execution paths: changing source files does not change a
 running published image until you build and tag a new image.
 
@@ -256,6 +256,24 @@ use the same overlay and check readiness again:
 docker compose restart openpost
 curl -fsS http://127.0.0.1:18081/api/v1/ready
 ```
+
+### Check analytics for a connected account
+
+Check the selected account's Analytics setting and grant before making an
+operator request. For Instagram and YouTube you can check the available
+account breakdowns independently of post imports. Run this from the deployed
+checkout using the OpenPost workspace and social account IDs.
+
+```sh
+docker compose exec -T openpost ./openpost imported-analytics \
+  --workspace-id "$WORKSPACE_ID" --account-id "$SOCIAL_ACCOUNT_ID" --account-insights
+```
+
+Keep the returned JSON private. Stop if the report indicates a missing
+permission or a retry deadline. The separate history command also enables
+future imports on a new account. Review the
+[operator instructions](https://github.com/seungwonme/openpost/blob/main/docs/development/analytics.md)
+before requesting history or video retention.
 
 ### Ingress update
 

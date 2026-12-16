@@ -51,6 +51,15 @@ const (
 	MetricReportLikes           = "report_likes"
 	MetricReportComments        = "report_comments"
 	MetricReportShares          = "report_shares"
+
+	MetricEstimatedRevenue        = "estimated_revenue_usd_micros"
+	MetricEstimatedAdRevenue      = "estimated_ad_revenue_usd_micros"
+	MetricEstimatedPremiumRevenue = "estimated_premium_revenue_usd_micros"
+	MetricGrossAdRevenue          = "gross_ad_revenue_usd_micros"
+	MetricPlaybackBasedCPM        = "playback_based_cpm_usd_micros"
+	MetricCPM                     = "cpm_usd_micros"
+	MetricMonetizedPlaybacks      = "monetized_playbacks"
+	MetricAdImpressions           = "ad_impressions"
 )
 
 // AnalyticsValues is deliberately open-ended. Providers expose different
@@ -64,6 +73,24 @@ type AnalyticsSupport struct {
 	ContentRequiredScopes []string
 	AccountUnavailable    string
 	ContentUnavailable    string
+}
+
+// FeatureScopes lets a user enable analytics if at least one supported read
+// is authorized. Each actual request still checks its own required scopes.
+func (s AnalyticsSupport) FeatureScopes(granted string) (required, missing []string) {
+	account := s.Account && len(MissingAnalyticsScopes(granted, s.AccountRequiredScopes)) == 0
+	content := s.Content && len(MissingAnalyticsScopes(granted, s.ContentRequiredScopes)) == 0
+	if account || (!content && s.Account) {
+		required = append(required, s.AccountRequiredScopes...)
+	}
+	if content || (!account && s.Content) {
+		for _, scope := range s.ContentRequiredScopes {
+			if !slices.Contains(required, scope) {
+				required = append(required, scope)
+			}
+		}
+	}
+	return required, MissingAnalyticsScopes(granted, required)
 }
 
 // AnalyticsAccountContext lets adapters describe support that varies by the

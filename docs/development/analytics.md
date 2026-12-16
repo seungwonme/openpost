@@ -8,7 +8,7 @@ This page is for contributors changing analytics collection, storage, or present
 
 `platform.AnalyticsAdapter` is optional and declares account and OpenPost-managed content support plus required scopes. Its methods return normalized counters. Missing keys mean “not reported”; zero means the provider returned a measured zero. Every metric carries a unit, aggregation meaning, provider source, and reporting period where applicable.
 
-OpenPost only tracks content published through OpenPost. There is no inventory for content published elsewhere: no provider history reads, no discovery jobs, and no external analytics sources. The publishing `platform.Adapter` remains unchanged. `platform.CommentAdapter`, `platform.EngagementAdapter`, and `platform.MessagingAdapter` stay separate from analytics. Each read path has its own access checks, cursors, data limits, and audit records.
+The workspace dashboard and its content totals cover OpenPost publications. The [native post library](native-post-imports.md) separately stores opted-in imports from the provider. An operator can measure those posts on demand without creating publications or changing dashboard totals. The publishing `platform.Adapter` remains unchanged. `platform.CommentAdapter`, `platform.EngagementAdapter`, and `platform.MessagingAdapter` stay separate from analytics. Each read path has its own access checks, cursors, data limits, and audit records.
 
 ## Persistence
 
@@ -32,11 +32,31 @@ The sweep uniqueness rule applies to pending sweeps. A running sweep can queue i
 
 ## API and UI
 
-`GET /api/v1/analytics` reads stored data only. The account, sort, range, and offset are bound into the opaque next cursor. It returns flat content references for OpenPost publications, metric metadata, and server-owned insights calculated before content pagination. Account growth remains explicitly account-wide. Page reads never call a provider.
+`GET /api/v1/analytics` serves stored data and prunes expired YouTube cache entries. The account, sort, range, and offset are bound into the opaque next cursor. It returns flat content references for OpenPost publications, metric metadata, and server-owned insights calculated before content pagination. Account growth remains explicitly account-wide. Page reads never call a provider.
 
 `POST /api/v1/analytics/refresh` requires editor access and reconsiders collection without bypassing provider gates. `POST /api/v1/analytics/repurpose` accepts a Workspace ID, discriminated content reference, and range in the request body. It recomputes bounded evidence and returns a fresh local composer handoff without writing a Publication, changing the source, or calling an AI provider.
 
 The API preserves engagement and exposure types. The frontend and mobile declarations are regenerated from Huma through OpenAPI. Analytics is intentionally not a first-class CLI or MCP workflow; their parity documentation continues to mark it unavailable rather than publishing a divergent contract.
+
+## Self-hosted reports
+
+The server binary supports operator reports for Instagram, Threads, LinkedIn, TikTok and YouTube when the adapter and grant support the requested read. X is excluded. Use the OpenPost workspace and social account IDs. The server applies the instance configuration, account choice and grant checks. Each type of read requires its own scopes. Use the operator command only for accounts you are authorized to manage.
+
+```sh
+openpost imported-analytics --workspace-id "$WORKSPACE_ID" --account-id "$SOCIAL_ACCOUNT_ID" --limit 1
+openpost imported-analytics --workspace-id "$WORKSPACE_ID" --account-id "$SOCIAL_ACCOUNT_ID" --account-insights
+openpost imported-analytics --workspace-id "$WORKSPACE_ID" --account-id "$SOCIAL_ACCOUNT_ID" --retention
+```
+
+- The first example measures one imported post. Imports must already be enabled. See [native post imports](native-post-imports.md) for the separate history and ongoing collection opt-in. A page contains at most ten posts, newest first.
+- The second reads Instagram or YouTube account breakdowns independently of post imports. Instagram reports reach, follow changes and profile link taps by category over 30 days and available follower demographics for this month. YouTube reports daily activity, traffic sources, countries, subscription status and viewer demographics for the previous 30 complete Pacific calendar days.
+- The third reads the retention curve for one imported YouTube video from publication through observation. It reports segment watch ratios, relative retention, starts, stops and impressions where available. This mode accepts a cursor and has a fixed page size of one.
+- Continue with `--after` and the returned `next_after` only after a successful page. An empty cursor ends the list. Stop on errors, check the status and respect `retry_at`. Provider rate limits block manual and scheduled analytics for the same account. Imported reports share an account reservation. They return JSON without saving report rows or access tokens in the analytics tables. Keep any exported data private and apply the provider's retention rules to copies.
+- YouTube revenue is optional and disabled by default. The server needs `OPENPOST_YOUTUBE_MONETARY_ANALYTICS_ENABLED=true`, an eligible channel and its explicit monetary grant. The dashboard formats `usd_micros` as USD. Raw export amounts retain the unit in the metric metadata. Account exports preserve their first six columns and append measured fields, metadata and collection issues.
+
+### YouTube Reporting API
+
+For one YouTube channel, `--thumbnail-reach` reads the latest available daily `channel_reach_basic_a1` report. Preserve the provider's date, channel, video, impressions and click-through rate. A missing job or pending report is distinct from zero impressions. The operator must explicitly request `--create-reach-job` to start daily report generation. The CLI checks existing jobs first. Inspect the current state after any ambiguous outcome before attempting another creation. Neither command changes the scopes of an existing grant.
 
 ## Reporting windows
 

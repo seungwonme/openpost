@@ -750,13 +750,11 @@ func (s *Service) supportForAnalytics(account models.SocialAccount, adapter any)
 	}
 	sup := s.resolveAnalyticsSupport(account, a, adapter)
 	supported := sup.Account || sup.Content
-	required := append([]string{}, sup.AccountRequiredScopes...)
-	required = append(required, sup.ContentRequiredScopes...)
+	required, missing := sup.FeatureScopes(account.GrantedScopes)
 	unavailable := firstNonEmpty(sup.AccountUnavailable, sup.ContentUnavailable)
 	if !supported {
 		return required, nil, unavailable, false
 	}
-	missing := missingScopes(account.GrantedScopes, required)
 	return required, missing, unavailable, true
 }
 

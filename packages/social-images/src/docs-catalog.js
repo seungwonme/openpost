@@ -147,6 +147,22 @@ export const docsPageCatalog = Object.freeze([
     }
   },
   {
+    "page": "automate/cli/workflows.mdx",
+    "title": "Manage workflows",
+    "description": "Create, publish, pause, inspect, and delete Workflows from the terminal.",
+    "route": "/automate/cli/workflows",
+    "agentRepresentation": {
+      "membership": "ordinary"
+    },
+    "agentDiscovery": {
+      "membership": "unlisted"
+    },
+    "agentCorpus": {
+      "membership": "included",
+      "section": "automate"
+    }
+  },
+  {
     "page": "automate/index.mdx",
     "title": "Automate",
     "description": "Choose the SDK, HTTP API, CLI, or n8n for an integration.",

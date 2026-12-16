@@ -48,6 +48,7 @@ export const assetSurfaceManifest = {
     "logos/linkedin.svg",
     "logos/x.svg",
     "logos/tiktok.svg",
+    "logos/youtube.svg",
     "logos/pinterest.svg",
     "logos/facebook.svg",
     "logos/instagram.svg",

@@ -51,6 +51,6 @@ export function analyticsMetricLabel(key: string): string {
 		case 'subscribers_lost':
 			return m.analytics_subscribers_lost();
 		default:
-			return key.replaceAll('_', ' ');
+			return key.replace(/_usd_micros$/, '').replaceAll('_', ' ');
 	}
 }

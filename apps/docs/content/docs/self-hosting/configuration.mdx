@@ -4,7 +4,7 @@ description: Configure URLs, storage, provider apps, and optional self-hosted se
 icon: Settings2
 ---
 
-The Docker Compose example reads `.env` when the container starts. Keep deployment settings there or in your secret store. OpenPost also has **Settings → Instance → Configuration** for settings it can store encrypted in its database. Environment values, including `_FILE` secrets, take precedence over matching database settings. Recreate the container with `docker compose up -d --force-recreate openpost` after changing `.env`. A plain restart keeps the previous environment.
+The Docker Compose example reads `.env` when the container starts. Keep deployment settings there or in your secret store. OpenPost also has **Settings → Instance → Configuration** for settings it can store encrypted in its database. For instance settings managed there, a saved override takes precedence at startup. Removing it restores the environment value or default on the next restart. Provider app credentials have their own precedence rules below. Recreate the container with `docker compose up -d --force-recreate openpost` after changing `.env`. A plain restart keeps the previous environment.
 
 ## Public addresses
 

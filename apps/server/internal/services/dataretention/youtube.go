@@ -153,16 +153,43 @@ func clearYouTubeImportCursors(ctx context.Context, db bun.IDB, now time.Time, w
 		return fmt.Errorf("find YouTube import cursors: %w", err)
 	}
 	for _, state := range states {
-		update := db.NewUpdate().Model((*models.PostImportState)(nil)).
-			Set("id = ?", uuid.NewString()).Set("cursor = ''").Set("cycle_started_at = NULL").
-			Set("failure_code = ''").Set("failure_message = ''").Set("next_eligible_at = NULL").Set("updated_at = ?", now).
-			Where("id = ? AND workspace_id = ?", state.ID, state.WorkspaceID)
-		if accountID == "" {
-			update = update.Where("cursor <> '' AND COALESCE(cycle_started_at, created_at) <= ?", now.Add(-YouTubeCacheAge))
+		if err := retireYouTubeImportCursor(ctx, db, now, state, accountID == ""); err != nil {
+			return err
 		}
-		if _, err := update.Exec(ctx); err != nil {
-			return fmt.Errorf("clear YouTube import cursor: %w", err)
-		}
+	}
+	return nil
+}
+
+// ExpireYouTubeImportCursor prevents a worker from sending an old cursor if
+// it runs before the scheduled retention sweep. The caller must stop using
+// the previous checkpoint when this returns true.
+func ExpireYouTubeImportCursor(ctx context.Context, db bun.IDB, now time.Time, state models.PostImportState) (bool, error) {
+	start := state.CycleStartedAt
+	if start.IsZero() {
+		start = state.CreatedAt
+	}
+	if state.Platform != "youtube" || state.Cursor == "" || start.After(now.Add(-YouTubeCacheAge)) {
+		return false, nil
+	}
+	return true, retireYouTubeImportCursor(ctx, db, now, state, true)
+}
+
+func retireYouTubeImportCursor(ctx context.Context, db bun.IDB, now time.Time, state models.PostImportState, expiredOnly bool) error {
+	// A lost cursor must never restart an unbounded history pass at page one.
+	// Keep provider throttling intact even when retiring the cursor.
+	update := db.NewUpdate().Model((*models.PostImportState)(nil)).
+		Set("id = ?", uuid.NewString()).Set("cursor = ''").Set("cycle_started_at = NULL").
+		Set("history_phase = CASE WHEN history_phase IN ('running', 'queued') THEN 'expired' ELSE history_phase END").
+		Set("failure_code = CASE WHEN status = 'rate_limited' THEN failure_code ELSE '' END").
+		Set("failure_message = CASE WHEN status = 'rate_limited' THEN failure_message ELSE '' END").
+		Set("next_eligible_at = CASE WHEN status = 'rate_limited' THEN next_eligible_at ELSE NULL END").
+		Set("updated_at = ?", now).
+		Where("id = ? AND workspace_id = ? AND platform = 'youtube'", state.ID, state.WorkspaceID)
+	if expiredOnly {
+		update = update.Where("cursor <> '' AND COALESCE(cycle_started_at, created_at) <= ?", now.Add(-YouTubeCacheAge))
+	}
+	if _, err := update.Exec(ctx); err != nil {
+		return fmt.Errorf("clear YouTube import cursor: %w", err)
 	}
 	return nil
 }

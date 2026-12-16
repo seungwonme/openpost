@@ -3,10 +3,14 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -132,19 +136,40 @@ func tiktokAnalyticsError(code string) error {
 const (
 	youtubeAnalyticsAPIBaseURL   = "https://youtubeanalytics.googleapis.com/v2"
 	youtubeAnalyticsReadScope    = "https://www.googleapis.com/auth/yt-analytics.readonly"
+	youtubeMonetaryReadScope     = "https://www.googleapis.com/auth/yt-analytics-monetary.readonly"
 	youtubeAnalyticsMetricSource = "youtube_analytics_api"
 )
 
-var youtubeAnalyticsReportMetrics = []string{
-	"views",
-	"estimatedMinutesWatched",
-	"averageViewDuration",
-	"averageViewPercentage",
-	"subscribersGained",
-	"subscribersLost",
-	"likes",
-	"comments",
-	"shares",
+// Keep the provider request and the accepted response columns together.
+// Each query only decodes the fields in its own metric list.
+type youtubeReportMetric struct {
+	name, key   string
+	unit        AnalyticsMetricUnit
+	multiplier  float64
+	aggregation AnalyticsMetricAggregation
+}
+
+var youtubeAnalyticsReportMetrics = []youtubeReportMetric{
+	{"views", MetricReportViews, AnalyticsMetricUnitCount, 1, AnalyticsMetricAggregationReportingPeriodTotal},
+	{"estimatedMinutesWatched", MetricEstimatedWatchTime, AnalyticsMetricUnitMilliseconds, 60_000, AnalyticsMetricAggregationReportingPeriodTotal},
+	{"averageViewDuration", MetricAverageViewDuration, AnalyticsMetricUnitMilliseconds, 1_000, AnalyticsMetricAggregationReportingPeriodAverage},
+	{"averageViewPercentage", MetricAverageViewPercentage, AnalyticsMetricUnitBasisPoints, 100, AnalyticsMetricAggregationReportingPeriodAverage},
+	{"subscribersGained", MetricSubscribersGained, AnalyticsMetricUnitCount, 1, AnalyticsMetricAggregationReportingPeriodTotal},
+	{"subscribersLost", MetricSubscribersLost, AnalyticsMetricUnitCount, 1, AnalyticsMetricAggregationReportingPeriodTotal},
+	{"likes", MetricReportLikes, AnalyticsMetricUnitCount, 1, AnalyticsMetricAggregationReportingPeriodTotal},
+	{"comments", MetricReportComments, AnalyticsMetricUnitCount, 1, AnalyticsMetricAggregationReportingPeriodTotal},
+	{"shares", MetricReportShares, AnalyticsMetricUnitCount, 1, AnalyticsMetricAggregationReportingPeriodTotal},
+}
+
+var youtubeMonetaryReportMetrics = []youtubeReportMetric{
+	{"estimatedRevenue", MetricEstimatedRevenue, AnalyticsMetricUnitUSDMicros, 1_000_000, AnalyticsMetricAggregationReportingPeriodTotal},
+	{"estimatedAdRevenue", MetricEstimatedAdRevenue, AnalyticsMetricUnitUSDMicros, 1_000_000, AnalyticsMetricAggregationReportingPeriodTotal},
+	{"estimatedRedPartnerRevenue", MetricEstimatedPremiumRevenue, AnalyticsMetricUnitUSDMicros, 1_000_000, AnalyticsMetricAggregationReportingPeriodTotal},
+	{"grossRevenue", MetricGrossAdRevenue, AnalyticsMetricUnitUSDMicros, 1_000_000, AnalyticsMetricAggregationReportingPeriodTotal},
+	{"monetizedPlaybacks", MetricMonetizedPlaybacks, AnalyticsMetricUnitCount, 1, AnalyticsMetricAggregationReportingPeriodTotal},
+	{"adImpressions", MetricAdImpressions, AnalyticsMetricUnitCount, 1, AnalyticsMetricAggregationReportingPeriodTotal},
+	{"cpm", MetricCPM, AnalyticsMetricUnitUSDMicros, 1_000_000, AnalyticsMetricAggregationReportingPeriodAverage},
+	{"playbackBasedCpm", MetricPlaybackBasedCPM, AnalyticsMetricUnitUSDMicros, 1_000_000, AnalyticsMetricAggregationReportingPeriodAverage},
 }
 
 func (y *YouTubeAdapter) AnalyticsSupport() AnalyticsSupport {
@@ -156,17 +181,39 @@ func (y *YouTubeAdapter) AnalyticsSupport() AnalyticsSupport {
 	}
 }
 
+// Google also permits activity reports with the monetary scope alone.
+// Accept that grant without requiring it from any other channel.
+func (y *YouTubeAdapter) AnalyticsSupportForAccount(input AnalyticsAccountContext) AnalyticsSupport {
+	support := y.AnalyticsSupport()
+	if y.monetaryAnalytics && len(MissingAnalyticsScopes(input.GrantedScopes, support.AccountRequiredScopes)) > 0 &&
+		len(MissingAnalyticsScopes(input.GrantedScopes, []string{youtubeMonetaryReadScope})) == 0 {
+		support.AccountRequiredScopes = []string{youtubeMonetaryReadScope}
+		support.ContentRequiredScopes = []string{youtubeMonetaryReadScope}
+	}
+	return support
+}
+
+var youtubeReportID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+func validYouTubeReportChannel(id string) bool {
+	return youtubeReportID.MatchString(id) && !strings.EqualFold(id, "MINE")
+}
+
 func (y *YouTubeAdapter) FetchAccountAnalytics(ctx context.Context, accessToken string, input AccountAnalyticsRequest) (AnalyticsValues, error) {
+	if !validYouTubeReportChannel(input.AccountID) {
+		return nil, NewAnalyticsError(AnalyticsStatusPermissionRequired, "missing_channel_id")
+	}
 	query := url.Values{
 		"part": {"statistics"},
 		"id":   {input.AccountID},
 	}
-	body, err := DoRequest(ctx, http.MethodGet, youtubeAPIBaseURL+"/channels?"+query.Encode(), nil, bearerHeaders(accessToken))
+	body, err := getYouTubeAnalytics(ctx, accessToken, youtubeAPIBaseURL+"/channels?"+query.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("youtube account analytics: %w", err)
 	}
 	var response struct {
 		Items []struct {
+			ID         string `json:"id"`
 			Statistics struct {
 				SubscriberCount string `json:"subscriberCount"`
 				VideoCount      string `json:"videoCount"`
@@ -180,6 +227,9 @@ func (y *YouTubeAdapter) FetchAccountAnalytics(ctx context.Context, accessToken 
 	if len(response.Items) == 0 {
 		return nil, NewAnalyticsError(AnalyticsStatusNotFound, "channel_not_found")
 	}
+	if len(response.Items) != 1 || response.Items[0].ID != input.AccountID {
+		return nil, NewAnalyticsError(AnalyticsStatusPermissionRequired, "channel_mismatch")
+	}
 	values := AnalyticsValues{}
 	addStringMetric(values, MetricFollowers, response.Items[0].Statistics.SubscriberCount)
 	addStringMetric(values, MetricPosts, response.Items[0].Statistics.VideoCount)
@@ -188,24 +238,37 @@ func (y *YouTubeAdapter) FetchAccountAnalytics(ctx context.Context, accessToken 
 }
 
 func (y *YouTubeAdapter) FetchContentAnalytics(ctx context.Context, accessToken string, input ContentAnalyticsRequest) (AnalyticsValues, error) {
+	if !validYouTubeReportChannel(input.AccountID) {
+		return nil, NewAnalyticsError(AnalyticsStatusPermissionRequired, "missing_channel_id")
+	}
 	ids := uniqueNonEmpty(input.ExternalIDs)
 	if len(ids) == 0 {
 		return nil, NewAnalyticsError(AnalyticsStatusNotFound, "missing_external_id")
+	}
+	for _, id := range ids {
+		if !youtubeReportID.MatchString(id) {
+			return nil, NewAnalyticsError(AnalyticsStatusFailed, "invalid_video_id")
+		}
 	}
 	total := AnalyticsValues{}
 	found := 0
 	for start := 0; start < len(ids); start += 50 {
 		end := min(start+50, len(ids))
 		query := url.Values{
-			"part": {"statistics"},
-			"id":   {strings.Join(ids[start:end], ",")},
+			"part":   {"snippet,statistics"},
+			"id":     {strings.Join(ids[start:end], ",")},
+			"fields": {"items(id,snippet(channelId),statistics(viewCount,likeCount,commentCount))"},
 		}
-		body, err := DoRequest(ctx, http.MethodGet, youtubeAPIBaseURL+"/videos?"+query.Encode(), nil, bearerHeaders(accessToken))
+		body, err := getYouTubeAnalytics(ctx, accessToken, youtubeAPIBaseURL+"/videos?"+query.Encode())
 		if err != nil {
 			return nil, fmt.Errorf("youtube content analytics: %w", err)
 		}
 		var response struct {
 			Items []struct {
+				ID      string `json:"id"`
+				Snippet struct {
+					ChannelID string `json:"channelId"`
+				} `json:"snippet"`
 				Statistics struct {
 					ViewCount    string `json:"viewCount"`
 					LikeCount    string `json:"likeCount"`
@@ -218,6 +281,9 @@ func (y *YouTubeAdapter) FetchContentAnalytics(ctx context.Context, accessToken 
 		}
 		found += len(response.Items)
 		for _, video := range response.Items {
+			if video.Snippet.ChannelID != input.AccountID || !slices.Contains(ids[start:end], video.ID) {
+				return nil, NewAnalyticsError(AnalyticsStatusPermissionRequired, "channel_mismatch")
+			}
 			addStringMetric(total, MetricViews, video.Statistics.ViewCount)
 			addStringMetric(total, MetricLikes, video.Statistics.LikeCount)
 			addStringMetric(total, MetricComments, video.Statistics.CommentCount)
@@ -235,7 +301,7 @@ func (y *YouTubeAdapter) FetchAccountAnalyticsMeasurements(ctx context.Context, 
 		return nil, err
 	}
 	measurements := youtubeLifetimeMeasurements(lifetime, AnalyticsMetricSubjectAccount)
-	report, err := y.fetchYouTubeAnalyticsReport(ctx, accessToken, input.ReportingPeriodStart, input.ReportingPeriodEnd, nil)
+	report, err := y.fetchYouTubeAnalyticsReport(ctx, accessToken, input.AccountID, input.ReportingPeriodStart, input.ReportingPeriodEnd, nil, input.GrantedScopes)
 	if err != nil {
 		return nil, err
 	}
@@ -249,7 +315,11 @@ func (y *YouTubeAdapter) FetchContentAnalyticsMeasurements(ctx context.Context, 
 		return nil, err
 	}
 	measurements := youtubeLifetimeMeasurements(lifetime, AnalyticsMetricSubjectContent)
-	report, err := y.fetchYouTubeAnalyticsReport(ctx, accessToken, input.ReportingPeriodStart, input.ReportingPeriodEnd, uniqueNonEmpty(input.ExternalIDs))
+	start := input.PublishedAt
+	if start.IsZero() {
+		start = input.ReportingPeriodStart
+	}
+	report, err := y.fetchYouTubeAnalyticsReport(ctx, accessToken, input.AccountID, start, input.ReportingPeriodEnd, uniqueNonEmpty(input.ExternalIDs), input.GrantedScopes)
 	if err != nil {
 		return nil, err
 	}
@@ -282,34 +352,101 @@ func addAnalyticsMeasurements(target, source AnalyticsMeasurements) {
 	}
 }
 
+// YouTube report dates are inclusive Pacific calendar days. Account callers
+// request a rolling interval (normally 30 days), ending before today's partial
+// day. Video reports include both the publication day and the observation day.
+func youtubeReportingDays(start, end time.Time, video bool) (time.Time, time.Time, error) {
+	if start.IsZero() || end.IsZero() || !start.Before(end) {
+		return time.Time{}, time.Time{}, NewAnalyticsError(AnalyticsStatusFailed, "invalid_reporting_period")
+	}
+	zone, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	midnight := func(at time.Time) time.Time {
+		year, month, day := at.In(zone).Date()
+		return time.Date(year, month, day, 0, 0, 0, 0, zone)
+	}
+	today := midnight(end)
+	if video {
+		return midnight(start), today, nil
+	}
+	// Count days before subtracting in local time. A change of daylight
+	// saving time can make 30 calendar days span 719 or 721 hours.
+	days := int(end.Sub(start).Round(24*time.Hour) / (24 * time.Hour))
+	if days < 1 {
+		return time.Time{}, time.Time{}, NewAnalyticsError(AnalyticsStatusFailed, "no_complete_reporting_day")
+	}
+	return today.AddDate(0, 0, -days), today.AddDate(0, 0, -1), nil
+}
+
 func (y *YouTubeAdapter) fetchYouTubeAnalyticsReport(
 	ctx context.Context,
-	accessToken string,
+	accessToken, channelID string,
 	start, end time.Time,
-	videoIDs []string,
+	videoIDs, grantedScopes []string,
 ) (AnalyticsMeasurements, error) {
-	start = start.UTC()
-	end = end.UTC()
-	if start.IsZero() || end.IsZero() || !start.Before(end) {
-		return nil, NewAnalyticsError(AnalyticsStatusFailed, "invalid_reporting_period")
+	first, last, err := youtubeReportingDays(start, end, len(videoIDs) > 0)
+	if err != nil {
+		return nil, err
 	}
 	query := url.Values{
-		"ids":       {"channel==MINE"},
-		"startDate": {start.Format(time.DateOnly)},
-		"endDate":   {end.Format(time.DateOnly)},
-		"metrics":   {strings.Join(youtubeAnalyticsReportMetrics, ",")},
+		"ids":       {"channel==" + channelID},
+		"startDate": {first.Format(time.DateOnly)},
+		"endDate":   {last.Format(time.DateOnly)},
 	}
+	// Persist the requested interval as instants, capping a partial video day
+	// at the observation time. The end of a complete day is exclusive.
+	start = first.UTC()
+	end = end.UTC()
 	if len(videoIDs) > 0 {
 		query.Set("filters", "video=="+strings.Join(videoIDs, ","))
+	} else {
+		end = last.AddDate(0, 0, 1).UTC()
 	}
-	response, err := doYouTubeRequest(ctx, http.MethodGet, youtubeAnalyticsAPIBaseURL+"/reports?"+query.Encode(), nil, bearerHeaders(accessToken))
+	metrics, err := queryYouTubeAnalytics(ctx, accessToken, query, youtubeAnalyticsReportMetrics, start, end)
+	if err != nil || !y.monetaryAnalytics || len(MissingAnalyticsScopes(strings.Join(grantedScopes, " "), []string{youtubeMonetaryReadScope})) != 0 {
+		return metrics, err
+	}
+
+	// A valid grant alone does not establish YouTube Partner Program eligibility.
+	// Keep ordinary measurements intact if the extra report is unavailable.
+	query.Set("currency", "USD")
+	revenue, err := queryYouTubeAnalytics(ctx, accessToken, query, youtubeMonetaryReportMetrics, start, end)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		status := AnalyticsStatusFailed
+		var providerErr *AnalyticsError
+		if errors.As(err, &providerErr) {
+			status = providerErr.Status
+			// Quotas apply to the next request too. Return the failure so the
+			// collector preserves its last snapshot and defers further reads.
+			if status == AnalyticsStatusRateLimited {
+				return nil, err
+			}
+		}
+		slog.WarnContext(ctx, "YouTube monetary report unavailable", "status", status)
+		return metrics, nil
+	}
+	addAnalyticsMeasurements(metrics, revenue)
+	return metrics, nil
+}
+
+func queryYouTubeAnalytics(ctx context.Context, accessToken string, query url.Values, requested []youtubeReportMetric, start, end time.Time) (AnalyticsMeasurements, error) {
+	names := make([]string, len(requested))
+	columns := make(map[string]youtubeReportMetric, len(requested))
+	for idx, field := range requested {
+		names[idx] = field.name
+		columns[field.name] = field
+	}
+	query.Set("metrics", strings.Join(names, ","))
+	body, err := getYouTubeAnalytics(ctx, accessToken, youtubeAnalyticsAPIBaseURL+"/reports?"+query.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("youtube analytics report: %w", err)
 	}
-	if response.statusCode < http.StatusOK || response.statusCode >= http.StatusMultipleChoices {
-		return nil, youtubeAnalyticsError(response)
-	}
-	measurements, err := decodeYouTubeAnalyticsReport(response.body, start, end)
+	measurements, err := decodeYouTubeAnalyticsReport(body, start, end, columns)
 	if err != nil {
 		return nil, fmt.Errorf("decoding youtube analytics report: %w", err)
 	}
@@ -323,7 +460,7 @@ type youtubeAnalyticsReportResponse struct {
 	Rows [][]json.RawMessage `json:"rows"`
 }
 
-func decodeYouTubeAnalyticsReport(body []byte, start, end time.Time) (AnalyticsMeasurements, error) {
+func decodeYouTubeAnalyticsReport(body []byte, start, end time.Time, columns map[string]youtubeReportMetric) (AnalyticsMeasurements, error) {
 	var report youtubeAnalyticsReportResponse
 	if err := json.Unmarshal(body, &report); err != nil {
 		return nil, err
@@ -334,23 +471,24 @@ func decodeYouTubeAnalyticsReport(body []byte, start, end time.Time) (AnalyticsM
 	}
 	row := report.Rows[0]
 	for column, header := range report.ColumnHeaders {
-		if column >= len(row) || string(row[column]) == "null" {
+		metric, requested := columns[header.Name]
+		if !requested || column >= len(row) || string(row[column]) == "null" {
 			continue
 		}
 		value, err := strconv.ParseFloat(strings.Trim(string(row[column]), `"`), 64)
 		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
 			continue
 		}
-		metric, normalized, unit, aggregation, ok := normalizeYouTubeAnalyticsMetric(header.Name, value)
-		if !ok {
+		normalized := math.Round(value * metric.multiplier)
+		if normalized >= float64(math.MaxInt64) || normalized < float64(math.MinInt64) {
 			continue
 		}
 		periodStart, periodEnd := start, end
-		measurements[metric] = AnalyticsMeasurement{
-			Value: normalized,
+		measurements[metric.key] = AnalyticsMeasurement{
+			Value: int64(normalized),
 			AnalyticsMetricMetadata: AnalyticsMetricMetadata{
-				Unit:        unit,
-				Aggregation: aggregation,
+				Unit:        metric.unit,
+				Aggregation: metric.aggregation,
 				Source:      youtubeAnalyticsMetricSource,
 				PeriodStart: &periodStart,
 				PeriodEnd:   &periodEnd,
@@ -360,42 +498,15 @@ func decodeYouTubeAnalyticsReport(body []byte, start, end time.Time) (AnalyticsM
 	return measurements, nil
 }
 
-func normalizeYouTubeAnalyticsMetric(name string, value float64) (string, int64, AnalyticsMetricUnit, AnalyticsMetricAggregation, bool) {
-	metric := ""
-	multiplier := float64(1)
-	unit := AnalyticsMetricUnitCount
-	aggregation := AnalyticsMetricAggregationReportingPeriodTotal
-	switch name {
-	case "views":
-		metric = MetricReportViews
-	case "estimatedMinutesWatched":
-		metric = MetricEstimatedWatchTime
-		multiplier = 60_000
-		unit = AnalyticsMetricUnitMilliseconds
-	case "averageViewDuration":
-		metric = MetricAverageViewDuration
-		multiplier = 1_000
-		unit = AnalyticsMetricUnitMilliseconds
-		aggregation = AnalyticsMetricAggregationReportingPeriodAverage
-	case "averageViewPercentage":
-		metric = MetricAverageViewPercentage
-		multiplier = 100
-		unit = AnalyticsMetricUnitBasisPoints
-		aggregation = AnalyticsMetricAggregationReportingPeriodAverage
-	case "subscribersGained":
-		metric = MetricSubscribersGained
-	case "subscribersLost":
-		metric = MetricSubscribersLost
-	case "likes":
-		metric = MetricReportLikes
-	case "comments":
-		metric = MetricReportComments
-	case "shares":
-		metric = MetricReportShares
-	default:
-		return "", 0, "", "", false
+func getYouTubeAnalytics(ctx context.Context, accessToken, endpoint string) ([]byte, error) {
+	response, err := doYouTubeRequest(ctx, http.MethodGet, endpoint, nil, bearerHeaders(accessToken))
+	if err != nil {
+		return nil, err
 	}
-	return metric, int64(math.Round(value * multiplier)), unit, aggregation, true
+	if response.statusCode < http.StatusOK || response.statusCode >= http.StatusMultipleChoices {
+		return nil, youtubeAnalyticsError(response)
+	}
+	return response.body, nil
 }
 
 func youtubeAnalyticsError(response *youtubeHTTPResponse) error {
@@ -405,14 +516,51 @@ func youtubeAnalyticsError(response *youtubeHTTPResponse) error {
 	}
 	status := AnalyticsStatusFailed
 	switch response.statusCode {
-	case http.StatusUnauthorized, http.StatusForbidden:
+	case http.StatusUnauthorized:
 		status = AnalyticsStatusPermissionRequired
+	case http.StatusForbidden:
+		status = AnalyticsStatusPermissionRequired
+		if reason := youtubeAnalyticsQuotaReason(response.body); reason != "" {
+			status, code = AnalyticsStatusRateLimited, reason
+		}
 	case http.StatusTooManyRequests:
 		status = AnalyticsStatusRateLimited
 	case http.StatusNotFound:
 		status = AnalyticsStatusNotFound
 	}
-	return NewAnalyticsError(status, code)
+	return &AnalyticsError{
+		Status: status, Code: code,
+		RetryAfter: parseRetryAfter(response.header.Get("Retry-After"), time.Now().UTC()),
+	}
+}
+
+// Google returns quota failures as either a 429 or a 403 with a typed reason.
+// Permission errors may use the same 403 status. Never infer quota from messages.
+func youtubeAnalyticsQuotaReason(body []byte) string {
+	type detail struct {
+		Reason string `json:"reason"`
+	}
+	var payload struct {
+		Error struct {
+			Status  string   `json:"status"`
+			Errors  []detail `json:"errors"`
+			Details []detail `json:"details"`
+		} `json:"error"`
+	}
+	if len(body) > 256*1024 || json.Unmarshal(body, &payload) != nil {
+		return ""
+	}
+	if payload.Error.Status == "RESOURCE_EXHAUSTED" {
+		return payload.Error.Status
+	}
+	for _, item := range append(payload.Error.Errors, payload.Error.Details...) {
+		switch item.Reason {
+		case "quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded", "userRateLimitExceeded",
+			"servingLimitExceeded", "variableTermLimitExceeded", "RATE_LIMIT_EXCEEDED", "QUOTA_EXCEEDED":
+			return item.Reason
+		}
+	}
+	return ""
 }
 
 func addStringMetric(values AnalyticsValues, metric, raw string) {

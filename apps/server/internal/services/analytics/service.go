@@ -133,6 +133,23 @@ func (s *Service) isAnalyticsEnabled(ctx context.Context, accountID string) bool
 	return enabled
 }
 
+// The account feature gate includes installation capability, grant scopes
+// and the stored choice. Report the missing prerequisite without attempting
+// a provider read or discarding the last successful measurements.
+func (s *Service) recordAnalyticsGate(ctx context.Context, subject, id string, account models.SocialAccount) error {
+	if adapter := s.analyticsAdapter(account); adapter != nil {
+		if tt, ok := adapter.(*platform.TikTokAdapter); ok && !tt.ScopeCapabilities().Analytics {
+			return s.recordUnavailable(ctx, subject, id, account, platform.AnalyticsStatusUnsupported,
+				"tiktok_display_api_disabled", "TikTok Display API is disabled on this instance. Check app approval and the instance settings before reconnecting.")
+		}
+		support := analyticsSupportForAccount(adapter, account)
+		if _, missing := support.FeatureScopes(account.GrantedScopes); len(missing) != 0 {
+			return s.recordUnavailable(ctx, subject, id, account, platform.AnalyticsStatusPermissionRequired, "missing_scope", missingScopeMessage(missing))
+		}
+	}
+	return s.recordUnavailable(ctx, subject, id, account, platform.AnalyticsStatusPermissionRequired, "feature_disabled", "Analytics is disabled for this account.")
+}
+
 func (s *Service) ScheduleSweep(ctx context.Context, runAt time.Time) error {
 	payload, err := json.Marshal(struct {
 		ScheduledFor string `json:"scheduled_for"`
@@ -246,8 +263,11 @@ func (s *Service) enqueueAccountJobs(ctx context.Context, accounts []models.Soci
 }
 
 func (s *Service) enqueueAccountJob(ctx context.Context, account models.SocialAccount, force bool, now time.Time) (bool, error) {
+	if blocked, err := s.accountRateLimited(ctx, account, now); err != nil || blocked {
+		return false, err
+	}
 	if !s.isAnalyticsEnabled(ctx, account.ID) {
-		return false, s.recordUnavailable(ctx, subjectAccount, account.ID, account, platform.AnalyticsStatusPermissionRequired, "feature_disabled", "Analytics is disabled for this account.")
+		return false, s.recordAnalyticsGate(ctx, subjectAccount, account.ID, account)
 	}
 	if !s.isProviderOperationEnabled(ctx, account) {
 		return false, s.recordUnavailable(ctx, subjectAccount, account.ID, account, platform.AnalyticsStatusPermissionRequired, "provider_readiness_blocked", "Provider analytics readiness is disabled.")
@@ -336,8 +356,11 @@ func (s *Service) enqueueRenditionJob(
 	force bool,
 	now time.Time,
 ) (bool, error) {
+	if blocked, err := s.accountRateLimited(ctx, account, now); err != nil || blocked {
+		return false, err
+	}
 	if !s.isAnalyticsEnabled(ctx, account.ID) {
-		return false, s.recordUnavailable(ctx, subjectRendition, rendition.ID, account, platform.AnalyticsStatusPermissionRequired, "feature_disabled", "Analytics is disabled for this account.")
+		return false, s.recordAnalyticsGate(ctx, subjectRendition, rendition.ID, account)
 	}
 	if !s.isProviderOperationEnabled(ctx, account) {
 		return false, s.recordUnavailable(ctx, subjectRendition, rendition.ID, account, platform.AnalyticsStatusPermissionRequired, "provider_readiness_blocked", "Provider analytics readiness is disabled.")
@@ -386,20 +409,17 @@ func (s *Service) syncAccount(ctx context.Context, accountID string) error {
 		}
 		return fmt.Errorf("load analytics account: %w", err)
 	}
+	if blocked, err := s.accountRateLimited(ctx, account, s.now()); err != nil || blocked {
+		return err
+	}
 	if !s.isAnalyticsEnabled(ctx, account.ID) {
-		return s.recordUnavailable(ctx, subjectAccount, account.ID, account, platform.AnalyticsStatusPermissionRequired, "feature_disabled", "Analytics is disabled for this account.")
+		return s.recordAnalyticsGate(ctx, subjectAccount, account.ID, account)
 	}
 	if !s.isProviderOperationEnabled(ctx, account) {
 		return s.recordUnavailable(ctx, subjectAccount, account.ID, account, platform.AnalyticsStatusPermissionRequired, "provider_readiness_blocked", "Provider analytics readiness is disabled.")
 	}
-	if account.Platform == "x" {
-		due, dueErr := s.subjectDue(ctx, subjectAccount, account.ID, s.now())
-		if dueErr != nil {
-			return dueErr
-		}
-		if !due {
-			return nil
-		}
+	if blocked, err := s.paidReadDeferred(ctx, account, subjectAccount, account.ID); err != nil || blocked {
+		return err
 	}
 	adapter := s.analyticsAdapter(account)
 	if adapter == nil {
@@ -412,7 +432,7 @@ func (s *Service) syncAccount(ctx context.Context, accountID string) error {
 	if missing := platform.MissingAnalyticsScopes(account.GrantedScopes, support.AccountRequiredScopes); len(missing) > 0 {
 		return s.recordUnavailable(ctx, subjectAccount, account.ID, account, platform.AnalyticsStatusPermissionRequired, "missing_scope", missingScopeMessage(missing))
 	}
-	token, err := s.analyticsAccessToken(ctx, adapter, account.ID)
+	token, err := s.currentReadToken(ctx, adapter, &account, subjectAccount)
 	if err != nil {
 		return s.recordFailure(ctx, subjectAccount, account.ID, account, adapter, err)
 	}
@@ -452,20 +472,17 @@ func (s *Service) syncRendition(ctx context.Context, renditionID string) error {
 	if account.ID == "" {
 		return nil
 	}
+	if blocked, err := s.accountRateLimited(ctx, account, s.now()); err != nil || blocked {
+		return err
+	}
 	if !s.isAnalyticsEnabled(ctx, account.ID) {
-		return s.recordUnavailable(ctx, subjectRendition, rendition.ID, account, platform.AnalyticsStatusPermissionRequired, "feature_disabled", "Analytics is disabled for this account.")
+		return s.recordAnalyticsGate(ctx, subjectRendition, rendition.ID, account)
 	}
 	if !s.isProviderOperationEnabled(ctx, account) {
 		return s.recordUnavailable(ctx, subjectRendition, rendition.ID, account, platform.AnalyticsStatusPermissionRequired, "provider_readiness_blocked", "Provider analytics readiness is disabled.")
 	}
-	if account.Platform == "x" {
-		due, dueErr := s.subjectDue(ctx, subjectRendition, rendition.ID, s.now())
-		if dueErr != nil {
-			return dueErr
-		}
-		if !due {
-			return nil
-		}
+	if blocked, err := s.paidReadDeferred(ctx, account, subjectRendition, rendition.ID); err != nil || blocked {
+		return err
 	}
 	adapter := s.analyticsAdapter(account)
 	if adapter == nil {
@@ -489,7 +506,7 @@ func (s *Service) syncRendition(ctx context.Context, renditionID string) error {
 	if err != nil {
 		return err
 	}
-	token, err := s.analyticsAccessToken(ctx, adapter, account.ID)
+	token, err := s.currentReadToken(ctx, adapter, &account, subjectRendition)
 	if err != nil {
 		return s.recordFailure(ctx, subjectRendition, rendition.ID, account, adapter, err)
 	}
