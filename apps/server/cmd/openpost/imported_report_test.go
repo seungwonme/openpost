@@ -28,7 +28,7 @@ func TestImportedAnalyticsCommand(t *testing.T) {
 	const cursor = "58635d6e-a76d-465b-b898-f11692afe28e"
 	const command = "imported-analytics --workspace-id " + workspace + " --account-id " + account
 
-	for _, input := range []string{"", "--limit 2 --after " + cursor, "--enable-history", "--account-insights", "--thumbnail-reach", "--create-reach-job", "--retention", "--retention --after " + cursor} {
+	for _, input := range []string{"", "--limit 2 --after " + cursor, "--store-report", "--enable-history", "--account-insights", "--thumbnail-reach", "--create-reach-job", "--retention", "--retention --after " + cursor} {
 		parsed, err := parseProcessCommand(strings.Fields(command + " " + input))
 		require.NoError(t, err)
 		require.Equal(t, processRoleMaintenance, parsed.role)
@@ -38,6 +38,7 @@ func TestImportedAnalyticsCommand(t *testing.T) {
 		require.Equal(t, workspace, options.WorkspaceID)
 		require.Equal(t, account, options.AccountID)
 		require.Equal(t, input == "--enable-history", options.enableHistory)
+		require.Equal(t, input == "--store-report", options.storeReport)
 		require.Equal(t, input == "--account-insights", options.AccountInsights)
 		require.Equal(t, input == "--thumbnail-reach", options.ThumbnailReach)
 		require.Equal(t, input == "--create-reach-job", options.CreateReachJob)
@@ -60,6 +61,8 @@ func TestImportedAnalyticsCommand(t *testing.T) {
 		"imported-analytics --account-id all --workspace-id " + workspace,
 		command + " --thumbnail-reach --create-reach-job", command + " --thumbnail-reach --after " + cursor,
 		command + " --create-reach-job=false", command + " --create-reach-job --enable-history", command + " --create-reach-job --retention",
+		command + " --store-report --enable-history", command + " --store-report --account-insights", command + " --store-report --create-reach-job",
+		command + " --store-report --limit 1", command + " --store-report --after " + cursor, command + " --store-report=false",
 		command + " --after invalid", command + " --after=", command + " --limit 0", command + " --limit 11",
 		command + " --enable-history --limit 1", command + " --account-insights --after " + cursor,
 		command + " --enable-history --account-insights", command + " --enable-history=false",
@@ -75,6 +78,61 @@ func TestImportedAnalyticsCommand(t *testing.T) {
 func TestImportedAnalyticsRequiresSelfHost(t *testing.T) {
 	err := runImportedReport(nil, &config.Config{Edition: config.EditionCloud}, nil, importedReportOptions{enableHistory: true}, io.Discard)
 	require.ErrorContains(t, err, "self-hosted")
+}
+
+func TestImportedAnalyticsStoreRejectsInvalidInput(t *testing.T) {
+	for _, input := range []string{
+		"", "{} {}", `{"unknown":"secret"}`, `{"account_id":"one","account_id":"two"}`,
+		`{"posts":[{"metrics":{"views":null}}]}`, `{"posts":[{"metrics":{"views":2.5}}]}`,
+		`{"posts":[{"metrics":{"views":1,"views":2}}]}`, strings.Repeat(" ", 1<<20) + "{}",
+	} {
+		_, err := readImportedReport(strings.NewReader(input))
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "secret")
+	}
+}
+
+func TestImportedAnalyticsStoreReadsOnePreviousReport(t *testing.T) {
+	ctx := t.Context()
+	db, account := importedReportDB(t)
+	now := time.Now().UTC()
+	grant := &models.OAuthGrant{ID: uuid.NewString(), Provider: account.Platform, WorkspaceID: account.WorkspaceID, AccessTokenEnc: []byte("not decryptable"), GrantedScopes: account.GrantedScopes, ValidationStatus: "valid"}
+	_, err := db.NewInsert().Model(grant).Exec(ctx)
+	require.NoError(t, err)
+	_, err = db.NewUpdate().Model(&account).Set("oauth_grant_id = ?", grant.ID).WherePK().Exec(ctx)
+	require.NoError(t, err)
+	_, err = db.NewInsert().Model(&models.AccountFeature{
+		WorkspaceID: account.WorkspaceID, SocialAccountID: account.ID, Feature: "analytics", Enabled: true, DecidedAt: now.Add(-time.Hour),
+	}).Exec(ctx)
+	require.NoError(t, err)
+	_, err = db.NewInsert().Model(&models.PostImportState{
+		ID: uuid.NewString(), WorkspaceID: account.WorkspaceID, SocialAccountID: account.ID, Platform: account.Platform, Enabled: true,
+		Status: "rate_limited", NextEligibleAt: now.Add(time.Hour), ImportWatermark: now.Add(-time.Hour),
+	}).Exec(ctx)
+	require.NoError(t, err)
+	post := models.ImportedPost{ID: uuid.NewString(), WorkspaceID: account.WorkspaceID, SocialAccountID: account.ID, Platform: account.Platform,
+		PublishedAt: now.Add(-48 * time.Hour).Truncate(time.Microsecond), FirstSeenAt: now.Add(-time.Minute), LastSeenAt: now, ProviderPostID: "remote"}
+	_, err = db.NewInsert().Model(&post).Exec(ctx)
+	require.NoError(t, err)
+	encoded, err := json.Marshal(analytics.ImportedReport{WorkspaceID: account.WorkspaceID, AccountID: account.ID, Platform: account.Platform, ObservedAt: now.Add(-time.Second),
+		Status: platform.AnalyticsStatusRateLimited, Posts: []analytics.ImportedPostMetrics{{
+			PostID: post.ID, ProviderPostID: post.ProviderPostID, PublishedAt: post.PublishedAt, ObservedAt: now, Status: platform.AnalyticsStatusOK,
+			Metrics: platform.AnalyticsValues{"views": 0}, MetricMetadata: map[string]platform.AnalyticsMetricMetadata{
+				"views": {Unit: platform.AnalyticsMetricUnitCount, Aggregation: platform.AnalyticsMetricAggregationLifetimeTotal, Source: "threads"},
+			},
+		}},
+	})
+	require.NoError(t, err)
+	options, err := parseImportedReport([]string{"--workspace-id", account.WorkspaceID, "--account-id", account.ID, "--store-report"})
+	require.NoError(t, err)
+	cfg := &config.Config{Edition: config.EditionSelfHost, ProviderApps: []platform.AppConfig{{Provider: "threads", ClientID: "client", ClientSecret: "fixture", RedirectURI: "https://app.test/callback"}}}
+	for _, want := range []int{1, 0} {
+		var out bytes.Buffer
+		require.NoError(t, runImportedReportWithInput(db, cfg, crypto.NewTokenEncryptor("fixture-key"), options, bytes.NewReader(encoded), &out))
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(out.Bytes(), &result))
+		require.Equal(t, map[string]any{"workspace_id": account.WorkspaceID, "account_id": account.ID, "stored": float64(want), "skipped": float64(1 - want)}, result)
+	}
 }
 
 func importedReportDB(t *testing.T) (*bun.DB, models.SocialAccount) {

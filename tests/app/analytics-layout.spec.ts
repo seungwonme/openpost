@@ -233,22 +233,50 @@ for (const [themeID, scheme] of [
           `analytics-layout-${width}-${randomUUID()}@example.com`,
         );
         const workspace = await createWorkspace(request, token, "Analytics layout");
+        let refreshReads = -1;
+        let staleCursorRequests = 0;
         await authenticatePage(page, token);
         await page.setViewportSize({ width, height: 1000 });
         const errors: string[] = [];
         page.on("pageerror", (error) => errors.push(error.message));
         await page.route("**/api/v1/account-features?**", (route) => route.fulfill({ json: [] }));
-        await page.route("**/api/v1/analytics?**", (route) =>
-          route.fulfill({
+        await page.route("**/api/v1/analytics?**", (route) => {
+          const params = new URL(route.request().url()).searchParams;
+          if (params.get("cursor")) {
+            if (refreshReads >= 0) {
+              staleCursorRequests++;
+              return route.fulfill({ status: 400, json: { detail: "Cursor expired" } });
+            }
+            return route.fulfill({
+              json: {
+                content: [
+                  {
+                    ...content[1],
+                    reference: { type: "openpost", publication_id: "older", rendition_id: "older" },
+                    title: "Earlier analytics result",
+                  },
+                ],
+              },
+            });
+          }
+          if (refreshReads >= 0) refreshReads++;
+          const hasOlder = params.get("days") === "7";
+          return route.fulfill({
             json: {
               range_days: 30,
-              content_total: content.length,
+              content_total: content.length + Number(hasOlder),
+              content_next_cursor: hasOlder ? "older-page" : undefined,
               publication_total: content.length,
+              pending_syncs: refreshReads === 1 ? 1 : 0,
               highlights: content.slice(0, 2),
               summary: {
                 followers: {
                   value:
-                    new URL(route.request().url()).searchParams.get("days") === "7" ? 200 : 100,
+                    refreshReads >= 2
+                      ? 241
+                      : new URL(route.request().url()).searchParams.get("days") === "7"
+                        ? 200
+                        : 100,
                   measured: 5,
                 },
                 engagement: { value: 30, measured: 5 },
@@ -306,8 +334,8 @@ for (const [themeID, scheme] of [
                 },
               })),
             },
-          }),
-        );
+          });
+        });
         const family = builtins.find((theme) => theme.id === themeID)!;
         await page.route("**/api/v1/themes/resolved?**", (route) =>
           route.fulfill({
@@ -379,12 +407,15 @@ for (const [themeID, scheme] of [
         await page.getByRole("button", { name: /^Reporting window:/ }).click();
         await page.getByRole("button", { name: "7 days", exact: true }).click();
         await expect(page.getByRole("img", { name: "200", exact: true })).toBeVisible();
+        await page.getByRole("button", { name: "Load more results" }).click();
+        await expect(page.getByText("Earlier analytics result", { exact: true })).toBeVisible();
         let finishRefresh!: () => void;
         const refreshFinished = new Promise<void>((resolve) => {
           finishRefresh = resolve;
         });
         await page.route("**/api/v1/analytics/refresh", async (route) => {
           await refreshFinished;
+          refreshReads = 0;
           await route.fulfill({ json: { queued: 5 } });
         });
         const refresh = page.getByTestId("analytics-refresh");
@@ -410,7 +441,12 @@ for (const [themeID, scheme] of [
           .toBe(true);
         await page.screenshot({ path: testInfo.outputPath("summary-refreshing.png") });
         finishRefresh();
+        await expect(page.getByRole("img", { name: "241", exact: true })).toBeVisible({
+          timeout: 12_000,
+        });
         await expect(refresh).toHaveAttribute("aria-busy", "false");
+        expect(staleCursorRequests).toBe(0);
+        await expect(page.getByText("Earlier analytics result", { exact: true })).toHaveCount(0);
         await expect(refresh).toBeFocused();
         expect((await refresh.boundingBox())!.width).toBe(refreshWidth);
         await expect(page.locator("html")).toHaveAttribute("data-theme-id", themeID);

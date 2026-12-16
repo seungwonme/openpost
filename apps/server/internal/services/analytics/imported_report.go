@@ -87,8 +87,8 @@ type ImportedPostMetrics struct {
 	MetricMetadata map[string]platform.AnalyticsMetricMetadata `json:"metric_metadata,omitempty"`
 }
 
-// ImportedReport measures one account on demand without creating publications,
-// rendition snapshots or changes to the app's analytics totals.
+// ImportedReport stores eligible post measurements separately from published
+// renditions. Account breakdowns and retention curves stay in the response.
 func (s *Service) ImportedReport(ctx context.Context, imports *postimport.Service, req ImportedReportRequest) (ImportedReport, error) {
 	var report ImportedReport
 	if !req.valid(imports) {
@@ -144,6 +144,9 @@ func (s *Service) ImportedReport(ctx context.Context, imports *postimport.Servic
 	if checkErr := s.checkReportAccount(settle, imports, req, account); checkErr != nil {
 		return ImportedReport{}, checkErr
 	}
+	if err := s.storeLiveReport(settle, account, req, report); err != nil {
+		return ImportedReport{}, err
+	}
 	return report, nil
 }
 
@@ -181,6 +184,10 @@ func (s *Service) reportAccount(ctx context.Context, imports *postimport.Service
 	if err != nil {
 		return account, nil, err
 	}
+	return s.authorizeReportAccount(ctx, account, req)
+}
+
+func (s *Service) authorizeReportAccount(ctx context.Context, account models.SocialAccount, req ImportedReportRequest) (models.SocialAccount, platform.AnalyticsAdapter, error) {
 	if !SupportsImportedReport(account.Platform) || strings.TrimSpace(account.AccountID) == "" {
 		return account, nil, errors.New("provider account does not support imported analytics")
 	}
@@ -221,31 +228,71 @@ func (s *Service) checkReportAccount(ctx context.Context, imports *postimport.Se
 	return nil
 }
 
-// A keyset cursor is valid only for a visible external post on this account.
 // Filter stale YouTube records here without deleting unrelated data.
-func (s *Service) reportPage(ctx context.Context, req ImportedReportRequest, account models.SocialAccount, now time.Time) ([]models.ImportedPost, error) {
-	query := func(m any) *bun.SelectQuery {
-		q := s.db.NewSelect().Model(m).Column("id", "provider_post_id", "published_at", "external_url").
-			Where("workspace_id = ? AND social_account_id = ? AND platform = ?", account.WorkspaceID, account.ID, account.Platform).
-			Where("origin = ? AND provider_post_id <> '' AND published_at < ?", platform.ImportedPostOriginExternal, now)
-		if account.Platform == "youtube" {
-			q = q.Where("last_seen_at > ?", now.Add(-dataretention.YouTubeCacheAge))
-		}
-		return q
+func visibleReportPosts(q *bun.SelectQuery, account models.SocialAccount, now time.Time) *bun.SelectQuery {
+	q = q.Where("?TableAlias.workspace_id = ? AND ?TableAlias.social_account_id = ? AND ?TableAlias.platform = ?", account.WorkspaceID, account.ID, account.Platform).
+		Where("?TableAlias.origin = ? AND TRIM(?TableAlias.provider_post_id) <> '' AND ?TableAlias.published_at < ?", platform.ImportedPostOriginExternal, now)
+	if account.Platform == "youtube" {
+		q = q.Where("?TableAlias.last_seen_at > ?", now.Add(-dataretention.YouTubeCacheAge))
 	}
-	var rows []models.ImportedPost
-	q := query(&rows)
-	if req.After != "" {
+	return q
+}
+
+type reportCandidate struct {
+	ID, ProviderPostID, ExternalURL string
+	PublishedAt, LastAttemptedAt    time.Time
+}
+
+// A delivery can resolve after import. Apply the dashboard's normalized
+// identities before counting page slots, even for provider URL aliases.
+// Stream in keyset order so an arbitrary number of owned rows can be skipped.
+func (s *Service) walkReportPosts(ctx context.Context, account models.SocialAccount, now time.Time, after string, visit func(reportCandidate) bool) error {
+	owned, err := s.managedImportIdentities(ctx, account.WorkspaceID, []string{account.ID}, map[string]models.SocialAccount{account.ID: account})
+	if err != nil {
+		return err
+	}
+	managed := func(id string) bool {
+		return owned[importedIdentity{account.ID, platform.NativePostPublishedIdentity(account.Platform, id)}]
+	}
+	q := visibleReportPosts(s.db.NewSelect().Model((*models.ImportedPost)(nil)), account, now).
+		Column("id", "provider_post_id", "published_at", "external_url").
+		ColumnExpr("m.last_attempted_at").
+		Join(`LEFT JOIN analytics_sync_states AS m ON m.subject_type = ? AND m.subject_id = ?TableAlias.id
+			AND m.workspace_id = ?TableAlias.workspace_id AND m.social_account_id = ?TableAlias.social_account_id
+			AND m.platform = ?TableAlias.platform`, subjectImportedPost).
+		Where("m.status IS NULL OR m.status <> ?", platform.AnalyticsStatusNotFound)
+	if after != "" {
 		var cursor models.ImportedPost
-		if err := query(&cursor).Where("id = ?", req.After).Scan(ctx); err != nil {
-			return nil, errors.New("invalid or expired imported post cursor")
+		seek := visibleReportPosts(s.db.NewSelect().Model(&cursor).Column("id", "provider_post_id", "published_at"), account, now)
+		if err := seek.Where("id = ?", after).Scan(ctx); err != nil || managed(cursor.ProviderPostID) || cursor.PublishedAt.IsZero() {
+			return errors.New("invalid or expired imported post cursor")
 		}
-		q = q.Where("(published_at < ? OR (published_at = ? AND id < ?))", cursor.PublishedAt, cursor.PublishedAt, cursor.ID)
+		q = q.Where("(?TableAlias.published_at < ? OR (?TableAlias.published_at = ? AND ?TableAlias.id < ?))", cursor.PublishedAt, cursor.PublishedAt, cursor.ID)
 	}
-	if err := q.Order("published_at DESC", "id DESC").Limit(req.Limit + 1).Scan(ctx); err != nil {
-		return nil, fmt.Errorf("read imported post page: %w", err)
+	rows, err := q.OrderExpr("?TableAlias.published_at DESC, ?TableAlias.id DESC").Rows(ctx)
+	if err != nil {
+		return fmt.Errorf("read imported post page: %w", err)
 	}
-	return rows, nil
+	defer rows.Close()
+	for rows.Next() {
+		var row reportCandidate
+		if err := s.db.ScanRow(ctx, rows, &row); err != nil {
+			return fmt.Errorf("scan imported post page: %w", err)
+		}
+		if !row.PublishedAt.IsZero() && !managed(row.ProviderPostID) && !visit(row) {
+			break
+		}
+	}
+	return rows.Err()
+}
+
+func (s *Service) reportPage(ctx context.Context, req ImportedReportRequest, account models.SocialAccount, now time.Time) ([]models.ImportedPost, error) {
+	posts := make([]models.ImportedPost, 0, req.Limit+1)
+	err := s.walkReportPosts(ctx, account, now, req.After, func(p reportCandidate) bool {
+		posts = append(posts, models.ImportedPost{ID: p.ID, ProviderPostID: p.ProviderPostID, PublishedAt: p.PublishedAt, ExternalURL: p.ExternalURL})
+		return len(posts) <= req.Limit
+	})
+	return posts, err
 }
 
 // A canonical Reel permalink supplies the media type even when Instagram

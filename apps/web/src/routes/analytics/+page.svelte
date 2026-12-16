@@ -8,6 +8,7 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 <script lang="ts">
 	import { appBranding } from '$lib/app-branding.svelte';
 	import AnalyticsDateRange from '$lib/components/analytics-date-range.svelte';
+	import AnalyticsImportedPosts from '$lib/components/analytics-imported-posts.svelte';
 	import type { AnalyticsRangeDays } from '@openpost/query-catalog';
 	import { page } from '$app/state';
 	import { untrack } from 'svelte';
@@ -21,6 +22,7 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 		analyticsQueryKeys
 	} from '@openpost/query-catalog';
 	import { createInfiniteQuery, createQuery } from '@tanstack/svelte-query';
+	import type { InfiniteData } from '@tanstack/query-core';
 	import { goto, replaceState } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { client } from '$lib/api/client';
@@ -110,17 +112,25 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 		selectedAccountWorkspaceID === currentWorkspaceID ? selectedAccountIDs : []
 	);
 
-	const analyticsQuery = createInfiniteQuery(() =>
-		analyticsOverviewQueryOptions(analyticsQueryAPI, currentWorkspaceID, {
+	const analyticsQuery = createInfiniteQuery(() => ({
+		...analyticsOverviewQueryOptions(analyticsQueryAPI, currentWorkspaceID, {
 			days: rangeDays,
 			from: rangeFrom,
 			to: rangeTo,
 			accountIds: queryAccountIDs,
 			sort: sortMode,
 			limit: 50
-		})
-	);
+		}),
+		// The POST only queues jobs. Poll stored results while a job is active.
+		refetchInterval: (query) =>
+			query.state.status === 'success' && (query.state.data?.pages[0]?.pending_syncs ?? 0) > 0
+				? 2500
+				: false
+	}));
 	const overview = $derived(combineAnalyticsPages(analyticsQuery.data?.pages ?? []));
+	const syncing = $derived(
+		refreshing || (!analyticsQuery.isError && (overview?.pending_syncs ?? 0) > 0)
+	);
 	const accounts = $derived(overview?.accounts ?? []);
 	const scopedAccounts = $derived(
 		accounts.filter(
@@ -242,7 +252,8 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 	const displayedSummary = $derived(overview?.summary ?? null);
 	const destinationCount = $derived(overview?.content_total ?? 0);
 	const hasMeasurements = $derived(
-		scopedAccounts.some((account) => Boolean(account.last_synced_at)) ||
+		(overview?.imported?.measured ?? 0) > 0 ||
+			scopedAccounts.some((account) => Boolean(account.last_synced_at)) ||
 			contentItems.some((item) => Boolean(item.collected_at || item.last_synced_at))
 	);
 	const initialLoading = $derived(
@@ -388,7 +399,7 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 	});
 
 	async function loadMoreContent() {
-		if (!overview?.content_next_cursor || loadingMore) return;
+		if (!overview?.content_next_cursor || loadingMore || syncing) return;
 		const result = await analyticsQuery.fetchNextPage();
 		if (!result.isError) return;
 		toastTone = 'error';
@@ -396,7 +407,7 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 	}
 
 	async function refreshAnalytics() {
-		if (!currentWorkspaceID || refreshing || analyticsAllDisabled) return;
+		if (!currentWorkspaceID || syncing || analyticsAllDisabled) return;
 		const view = {
 			session: captureQueryMutationSession(),
 			sequence: ++refreshSequence,
@@ -409,11 +420,27 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 			});
 			if (!settleQueryMutationSession(view.session, response.response)) return;
 			if (response.error || !response.data) throw new Error(m.analytics_refresh_failed());
+			const queryKey = analyticsQueryKeys.all(view.workspaceID);
 			const reconciled = await reconcileQueryMutation(queryClient, view.session, {
+				cancel: [{ queryKey }],
+				// A saved measurement changes the population revision. Old continuation
+				// cursors cannot be reused while a refresh is writing new results.
+				reconcile: () => {
+					queryClient.setQueriesData<InfiniteData<AnalyticsOverview, string>>(
+						{ queryKey },
+						(current) =>
+							!current || current.pages.length < 2
+								? current
+								: {
+										pages: current.pages.slice(0, 1),
+										pageParams: current.pageParams.slice(0, 1)
+									}
+					);
+				},
 				invalidate: [
 					{
-						queryKey: analyticsQueryKeys.all(view.workspaceID),
-						refetchType: 'none'
+						queryKey,
+						refetchType: 'active'
 					}
 				]
 			});
@@ -987,15 +1014,15 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 			size="icon-sm"
 			onclick={refreshAnalytics}
 			disabled={!overview || accounts.length === 0 || analyticsAllDisabled}
-			aria-busy={refreshing}
-			aria-disabled={refreshing || undefined}
-			aria-label={refreshing ? m.analytics_refreshing() : m.analytics_refresh()}
-			title={refreshing ? m.analytics_refreshing() : m.analytics_refresh()}
+			aria-busy={syncing}
+			aria-disabled={syncing || undefined}
+			aria-label={syncing ? m.analytics_refreshing() : m.analytics_refresh()}
+			title={syncing ? m.analytics_refreshing() : m.analytics_refresh()}
 			data-testid="analytics-refresh"
 		>
 			<ThemeIcon
 				role="refresh"
-				class={refreshing ? 'size-4 animate-spin motion-reduce:animate-none' : 'size-4'}
+				class={syncing ? 'size-4 animate-spin motion-reduce:animate-none' : 'size-4'}
 			/>
 		</Button>
 	</div>
@@ -1064,6 +1091,16 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 			{/if}
 
 			<div class="space-y-1">
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<SectionHeading level={2} size="section">{m.analytics_managed_posts()}</SectionHeading>
+					{#if overview?.imported?.total}
+						<Button variant="outline" size="sm" href="#imported-posts">
+							{m.account_imports_heading()}
+							{overview.imported.total.toLocaleString(getLocaleTag())}
+							<ThemeIcon role="chevron-down" class="size-3.5" />
+						</Button>
+					{/if}
+				</div>
 				<p class="text-sm text-foreground">
 					{m.analytics_period_lead({
 						range: rangeLabel,
@@ -1170,6 +1207,14 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 					/>
 				</div>
 			</section>
+
+			{#if overview}
+				{#key JSON.stringify( [currentWorkspaceID, rangeDays, rangeFrom, rangeTo, queryAccountIDs, sortMode] )}
+					<div id="imported-posts" class="scroll-mt-4">
+						<AnalyticsImportedPosts imported={overview.imported} />
+					</div>
+				{/key}
+			{/if}
 
 			<section
 				class="rounded-xl border bg-card p-4 sm:p-5"
@@ -1567,7 +1612,7 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 							</p>
 						</div>
 						{#if overview?.content_next_cursor}
-							<Button variant="outline" onclick={loadMoreContent} disabled={loadingMore}>
+							<Button variant="outline" onclick={loadMoreContent} disabled={loadingMore || syncing}>
 								{loadingMore ? m.analytics_loading_more() : m.analytics_load_more()}
 							</Button>
 						{/if}

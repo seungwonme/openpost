@@ -12,10 +12,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openpost/backend/internal/database"
+	"github.com/openpost/backend/internal/jobregistry"
 	"github.com/openpost/backend/internal/models"
 	"github.com/openpost/backend/internal/platform"
 	"github.com/openpost/backend/internal/services/dataretention"
 	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/dialect"
 )
 
 type MetricSummary struct {
@@ -143,6 +146,8 @@ type PublicationOverview struct {
 }
 
 type Overview struct {
+	Imported            *ImportedOverview     `json:"imported,omitempty"`
+	PendingSyncs        int                   `json:"pending_syncs,omitempty"`
 	VisibilityBreakdown []VisibilityBreakdown `json:"visibility_breakdown"`
 	Performance         []AccountPerformance  `json:"performance"`
 	Highlights          []ContentOverview     `json:"highlights"`
@@ -232,6 +237,10 @@ func (s *Service) OverviewWithOptions(ctx context.Context, workspaceID string, d
 	if err != nil {
 		return Overview{}, err
 	}
+	if err := s.loadOverviewDashboard(ctx, workspaceID, accountByID, options, &result); err != nil {
+		return Overview{}, err
+	}
+	start = result.RangeStart
 	stateByID, lastSyncedAt, err := s.loadOverviewStates(ctx, workspaceID)
 	if err != nil {
 		return Overview{}, err
@@ -315,6 +324,43 @@ func normalizeOverviewOptions(options OverviewOptions) OverviewOptions {
 	return options
 }
 
+// Imported posts and active jobs belong to the first dashboard response.
+// Exports and continuation pages only read the managed post population.
+func (s *Service) loadOverviewDashboard(ctx context.Context, workspaceID string, accounts map[string]models.SocialAccount, options OverviewOptions, result *Overview) error {
+	if options.Unpaged || options.Cursor != "" {
+		return nil
+	}
+	var err error
+	result.PendingSyncs, err = s.pendingAnalyticsSyncs(ctx, workspaceID, result.GeneratedAt)
+	if err != nil {
+		return err
+	}
+	result.Imported, err = s.loadImportedOverview(ctx, workspaceID, accounts, options, result)
+	return err
+}
+
+// Account and rendition jobs identify their subject in the payload. Scope
+// them through their owner and ignore malformed jobs and future retries.
+func (s *Service) pendingAnalyticsSyncs(ctx context.Context, workspaceID string, now time.Time) (int, error) {
+	subject := func(key string) string {
+		valid := "json_valid(job.payload)"
+		if s.db.Dialect().Name() == dialect.PG {
+			valid = "job.payload IS JSON OBJECT"
+		}
+		return "CASE WHEN " + valid + " THEN " + database.JSONTextExpr(s.db, "job.payload", key) + " END"
+	}
+	count, err := s.db.NewSelect().Model((*models.Job)(nil)).
+		Where("job.status = ? OR (job.status = ? AND job.run_at <= ?)", jobregistry.StatusProcessing, jobregistry.StatusPending, now).
+		Where(`(job.type = ? AND EXISTS (SELECT 1 FROM social_accounts a WHERE a.workspace_id = ? AND a.id = `+subject("account_id")+`))
+			OR (job.type = ? AND EXISTS (SELECT 1 FROM renditions r JOIN publications p ON p.id = r.publication_id
+			    WHERE p.workspace_id = ? AND r.id = `+subject("rendition_id")+`))`,
+			JobTypeAccountSync, workspaceID, JobTypeRenditionSync, workspaceID).Count(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("count pending analytics syncs: %w", err)
+	}
+	return count, nil
+}
+
 func (s *Service) loadOverviewAccounts(
 	ctx context.Context,
 	workspaceID string,
@@ -362,6 +408,7 @@ func (s *Service) loadOverviewStates(
 	if err := s.db.NewSelect().
 		Model(&latest).
 		Where("workspace_id = ?", workspaceID).
+		Where("subject_type IN (?, ?)", subjectAccount, subjectRendition).
 		Where("last_success_at IS NOT NULL").
 		OrderExpr("last_success_at DESC").
 		Limit(1).

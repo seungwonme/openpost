@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -24,7 +26,9 @@ import (
 	"github.com/uptrace/bun"
 )
 
-const importedReportUsage = "       openpost imported-analytics --workspace-id UUID --account-id UUID [--enable-history | --account-insights | --thumbnail-reach | --create-reach-job | [--retention | --limit 1..10] [--after UUID]]\n" +
+const importedReportUsage = "       openpost imported-analytics --workspace-id UUID --account-id UUID [--store-report | --enable-history | --account-insights | --thumbnail-reach | --create-reach-job | [--retention | --limit 1..10] [--after UUID]]\n" +
+	"       Post reports save eligible measurements for the workspace dashboard.\n" +
+	"       --store-report reads one previous post report from stdin without contacting a provider.\n" +
 	"       --enable-history queues a one-time history import. For a new account it also enables daily imports of future posts. It respects an explicit opt-out.\n" +
 	"       --account-insights reads account breakdowns for Instagram or YouTube.\n" +
 	"       --thumbnail-reach reads the latest available YouTube thumbnail report.\n" +
@@ -35,6 +39,7 @@ const importedReportUsage = "       openpost imported-analytics --workspace-id U
 type importedReportOptions struct {
 	analytics.ImportedReportRequest
 	enableHistory bool
+	storeReport   bool
 }
 
 func parseImportedReport(args []string) (importedReportOptions, error) {
@@ -45,6 +50,7 @@ func parseImportedReport(args []string) (importedReportOptions, error) {
 	flags.StringVar(&options.AccountID, "account-id", "", "Social account ID")
 	flags.StringVar(&options.After, "after", "", "Previous page's last imported post ID")
 	flags.IntVar(&options.Limit, "limit", analytics.MaxImportedReportSize, "Number of posts")
+	flags.BoolVar(&options.storeReport, "store-report", false, "Save an existing post report from stdin")
 	flags.BoolVar(&options.ThumbnailReach, "thumbnail-reach", false, "Read the latest daily YouTube reach report")
 	flags.BoolVar(&options.CreateReachJob, "create-reach-job", false, "Create YouTube daily reach reports when missing")
 	flags.BoolVar(&options.Retention, "retention", false, "Read audience retention for one imported YouTube video")
@@ -81,7 +87,7 @@ func (o importedReportOptions) validFlags(args []string) bool {
 		}
 		seen[name] = true
 	}
-	exclusive := map[string]bool{"account-insights": o.AccountInsights, "enable-history": o.enableHistory, "thumbnail-reach": o.ThumbnailReach, "create-reach-job": o.CreateReachJob}
+	exclusive := map[string]bool{"store-report": o.storeReport, "account-insights": o.AccountInsights, "enable-history": o.enableHistory, "thumbnail-reach": o.ThumbnailReach, "create-reach-job": o.CreateReachJob}
 	for flagName, enabled := range exclusive {
 		if seen[flagName] {
 			return len(seen) == 3 && enabled
@@ -127,6 +133,10 @@ func newReadProviderRegistrar(disabled []string, service *analytics.Service, imp
 }
 
 func runImportedReport(db *bun.DB, cfg *config.Config, encryptor *crypto.TokenEncryptor, options importedReportOptions, out io.Writer) error {
+	return runImportedReportWithInput(db, cfg, encryptor, options, os.Stdin, out)
+}
+
+func runImportedReportWithInput(db *bun.DB, cfg *config.Config, encryptor *crypto.TokenEncryptor, options importedReportOptions, in io.Reader, out io.Writer) error {
 	if cfg.Edition != config.EditionSelfHost {
 		return errors.New("imported-analytics requires a self-hosted instance")
 	}
@@ -153,6 +163,20 @@ func runImportedReport(db *bun.DB, cfg *config.Config, encryptor *crypto.TokenEn
 		registerReadProvider(key, provider)
 	}
 	service.SetFeatureGate(accountfeatures.NewService(db, providers, &accountfeatures.EntitlementPlanPolicy{Entitlements: entitlements.NewSelfHostedService()}))
+	if options.storeReport {
+		report, err := readImportedReport(in)
+		if err != nil {
+			return err
+		}
+		stored, err := service.StoreImportedReport(ctx, imports, options.WorkspaceID, options.AccountID, report)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(map[string]any{
+			"workspace_id": options.WorkspaceID, "account_id": options.AccountID,
+			"stored": stored, "skipped": len(report.Posts) - stored,
+		})
+	}
 	if options.enableHistory {
 		state, err := imports.EnableHistory(ctx, options.WorkspaceID, options.AccountID)
 		if err != nil {
@@ -169,4 +193,48 @@ func runImportedReport(db *bun.DB, cfg *config.Config, encryptor *crypto.TokenEn
 		return fmt.Errorf("imported analytics: %w", err)
 	}
 	return json.NewEncoder(out).Encode(report)
+}
+
+func readImportedReport(in io.Reader) (analytics.ImportedReport, error) {
+	const maxSize = 1 << 20
+	var report analytics.ImportedReport
+	data, err := io.ReadAll(io.LimitReader(in, maxSize+1))
+	if err != nil || len(data) > maxSize || !json.Valid(data) {
+		return report, errors.New("expected one post report of at most 1 MiB")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&report) != nil || !validReportValue(json.NewDecoder(bytes.NewReader(data)), 0) {
+		return analytics.ImportedReport{}, errors.New("invalid post report JSON")
+	}
+	return report, nil
+}
+
+// encoding/json otherwise accepts duplicate properties and null integer
+// values. Provider reports omit unavailable counters and preserve real zeroes.
+func validReportValue(decoder *json.Decoder, depth int) bool {
+	token, err := decoder.Token()
+	if err != nil || token == nil || depth > 8 {
+		return false
+	}
+	delim, container := token.(json.Delim)
+	if !container {
+		return true
+	}
+	seen := make(map[string]bool)
+	for decoder.More() {
+		if delim == '{' {
+			field, err := decoder.Token()
+			key, ok := field.(string)
+			if err != nil || !ok || key != strings.ToLower(key) || seen[key] {
+				return false
+			}
+			seen[key] = true
+		}
+		if !validReportValue(decoder, depth+1) {
+			return false
+		}
+	}
+	_, err = decoder.Token()
+	return err == nil
 }

@@ -158,8 +158,9 @@ type Config struct {
 	ThreadsClientSecret string
 	ThreadsRedirectURI  string
 
-	DisableTikTokDisplayAPI  bool
-	YouTubeMonetaryAnalytics bool
+	DisableTikTokDisplayAPI         bool
+	YouTubeMonetaryAnalytics        bool
+	ImportedAnalyticsRefreshEnabled bool
 
 	ProviderApps                  []platform.AppConfig
 	ConnectorsFile                string
@@ -367,13 +368,14 @@ func Load() *Config {
 		EnableLinkedInMemberReads:     getEnvBoolWithAliases(false, "OPENPOST_LINKEDIN_MEMBER_READS_ENABLED"),
 		EnableLinkedInMemberAnalytics: getEnvBoolWithAliases(false, "OPENPOST_LINKEDIN_MEMBER_ANALYTICS_ENABLED"),
 
-		ThreadsClientID:               getEnvWithFallbacks("THREADS_CLIENT_ID", ""),
-		ThreadsClientSecret:           getEnvWithFallbacks("THREADS_CLIENT_SECRET", ""),
-		ThreadsRedirectURI:            oauthRedirectFromFrontend("THREADS_REDIRECT_URI", "", frontendURL, "/api/v1/accounts/threads/callback"),
-		DisableTikTokDisplayAPI:       getEnvBoolWithAliases(false, "OPENPOST_DISABLE_TIKTOK_DISPLAY_API"),
-		YouTubeMonetaryAnalytics:      getEnvBoolWithAliases(false, "OPENPOST_YOUTUBE_MONETARY_ANALYTICS_ENABLED"),
-		DisabledProviders:             parseStringList(getEnvDefault("OPENPOST_DISABLED_PROVIDERS", "")),
-		ProviderCertificationEnforced: getEnvBoolWithAliases(false, "OPENPOST_PROVIDER_CERTIFICATION_ENFORCED"),
+		ThreadsClientID:                 getEnvWithFallbacks("THREADS_CLIENT_ID", ""),
+		ThreadsClientSecret:             getEnvWithFallbacks("THREADS_CLIENT_SECRET", ""),
+		ThreadsRedirectURI:              oauthRedirectFromFrontend("THREADS_REDIRECT_URI", "", frontendURL, "/api/v1/accounts/threads/callback"),
+		DisableTikTokDisplayAPI:         getEnvBoolWithAliases(false, "OPENPOST_DISABLE_TIKTOK_DISPLAY_API"),
+		YouTubeMonetaryAnalytics:        getEnvBoolWithAliases(false, "OPENPOST_YOUTUBE_MONETARY_ANALYTICS_ENABLED"),
+		ImportedAnalyticsRefreshEnabled: edition == EditionSelfHost && getEnvBoolWithAliases(false, "OPENPOST_IMPORTED_ANALYTICS_REFRESH_ENABLED"),
+		DisabledProviders:               parseStringList(getEnvDefault("OPENPOST_DISABLED_PROVIDERS", "")),
+		ProviderCertificationEnforced:   getEnvBoolWithAliases(false, "OPENPOST_PROVIDER_CERTIFICATION_ENFORCED"),
 
 		StorageDriver:     getEnvEnum("OPENPOST_STORAGE_DRIVER", StorageDriverLocal, StorageDriverLocal, StorageDriverS3),
 		MediaPath:         getEnvDefault("OPENPOST_MEDIA_PATH", "./media"),
