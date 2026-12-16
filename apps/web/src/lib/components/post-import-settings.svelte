@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createQuery } from '@tanstack/svelte-query';
 	import {
+		analyticsQueryKeys,
 		postImportPageQueryOptions,
 		postImportQueryKey,
 		postImportQueryOptions
@@ -98,6 +99,7 @@
 				body: { workspace_id: requestWorkspaceID, enabled }
 			});
 			if (error || !data) throw new Error(error?.detail || m.account_imports_save_failed());
+			queryClient.removeQueries({ queryKey: analyticsQueryKeys.all(requestWorkspaceID) });
 			queryClient.setQueryData(postImportQueryKey(requestWorkspaceID, requestAccountID), data);
 		} catch (cause) {
 			if (workspaceID === requestWorkspaceID && accountID === requestAccountID) {

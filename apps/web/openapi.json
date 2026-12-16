@@ -11559,6 +11559,103 @@
 				"required": ["id", "name"],
 				"type": "object"
 			},
+			"ImportedContent": {
+				"additionalProperties": false,
+				"properties": {
+					"account_id": {
+						"type": "string"
+					},
+					"collected_at": {
+						"format": "date-time",
+						"type": "string"
+					},
+					"engagement": {
+						"format": "int64",
+						"type": "integer"
+					},
+					"excerpt": {
+						"type": "string"
+					},
+					"external_url": {
+						"type": "string"
+					},
+					"id": {
+						"type": "string"
+					},
+					"metric_metadata": {
+						"additionalProperties": {
+							"$ref": "#/components/schemas/AnalyticsMetricMetadata"
+						},
+						"type": "object"
+					},
+					"metrics": {
+						"additionalProperties": {
+							"format": "int64",
+							"type": "integer"
+						},
+						"type": "object"
+					},
+					"platform": {
+						"type": "string"
+					},
+					"published_at": {
+						"format": "date-time",
+						"type": "string"
+					},
+					"status": {
+						"type": "string"
+					},
+					"title": {
+						"type": "string"
+					},
+					"username": {
+						"type": "string"
+					},
+					"visibility": {
+						"$ref": "#/components/schemas/ContentVisibility"
+					}
+				},
+				"required": [
+					"id",
+					"account_id",
+					"platform",
+					"username",
+					"title",
+					"excerpt",
+					"published_at",
+					"status",
+					"metrics",
+					"metric_metadata"
+				],
+				"type": "object"
+			},
+			"ImportedOverview": {
+				"additionalProperties": false,
+				"properties": {
+					"engagement": {
+						"$ref": "#/components/schemas/MetricSummary"
+					},
+					"items": {
+						"items": {
+							"$ref": "#/components/schemas/ImportedContent"
+						},
+						"type": ["array", "null"]
+					},
+					"measured": {
+						"format": "int64",
+						"type": "integer"
+					},
+					"total": {
+						"format": "int64",
+						"type": "integer"
+					},
+					"visibility": {
+						"$ref": "#/components/schemas/MetricSummary"
+					}
+				},
+				"required": ["total", "measured", "visibility", "engagement", "items"],
+				"type": "object"
+			},
 			"ImportedPostResponse": {
 				"additionalProperties": false,
 				"properties": {
@@ -15487,6 +15584,9 @@
 						},
 						"type": ["array", "null"]
 					},
+					"imported": {
+						"$ref": "#/components/schemas/ImportedOverview"
+					},
 					"insights": {
 						"items": {
 							"$ref": "#/components/schemas/Insight"
@@ -15496,6 +15596,10 @@
 					"last_synced_at": {
 						"format": "date-time",
 						"type": "string"
+					},
+					"pending_syncs": {
+						"format": "int64",
+						"type": "integer"
 					},
 					"performance": {
 						"items": {

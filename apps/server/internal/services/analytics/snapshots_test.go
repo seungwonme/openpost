@@ -14,6 +14,7 @@ func TestOverviewInsightsUseLatestStoredSnapshotsAcrossTheFullFilteredPopulation
 	for _, backend := range []string{"sqlite", "postgres"} {
 		t.Run(backend, func(t *testing.T) {
 			db := analyticsSnapshotTestDB(t, backend,
+				(*models.Job)(nil), (*models.PostImportState)(nil),
 				(*models.Publication)(nil), (*models.Rendition)(nil), (*models.SocialAccount)(nil),
 				(*models.AnalyticsSyncState)(nil), (*models.AnalyticsAccountSnapshot)(nil))
 			now := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
@@ -93,6 +94,7 @@ func TestOverviewTrendBaselinePrecedesTheRangeBoundary(t *testing.T) {
 			} {
 				t.Run(baseline.name, func(t *testing.T) {
 					db := analyticsSnapshotTestDB(t, backend,
+						(*models.Job)(nil), (*models.PostImportState)(nil),
 						(*models.Publication)(nil), (*models.Rendition)(nil), (*models.SocialAccount)(nil),
 						(*models.AnalyticsSyncState)(nil), (*models.AnalyticsAccountSnapshot)(nil))
 					now := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)

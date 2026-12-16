@@ -107,7 +107,10 @@ func TestImportedReportPagesPreserveMeasurementsWithoutPublishing(t *testing.T) 
 	_, err = s.ImportedReport(ctx, imports, req)
 	require.ErrorContains(t, err, "cursor")
 	require.Len(t, adapter.received, 3)
-	for _, model := range []any{(*models.Publication)(nil), (*models.Rendition)(nil), (*models.AnalyticsSyncState)(nil), (*models.AnalyticsAccountSnapshot)(nil), (*models.AnalyticsRenditionSnapshot)(nil)} {
+	count, err := s.db.NewSelect().Model((*models.AnalyticsSyncState)(nil)).Where("subject_type = ?", "imported_post").Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 3, count, "each imported post has a dashboard measurement")
+	for _, model := range []any{(*models.Publication)(nil), (*models.Rendition)(nil), (*models.AnalyticsAccountSnapshot)(nil), (*models.AnalyticsRenditionSnapshot)(nil)} {
 		count, err := s.db.NewSelect().Model(model).Count(ctx)
 		require.NoError(t, err)
 		require.Zero(t, count)

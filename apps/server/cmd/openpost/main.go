@@ -613,6 +613,9 @@ func main() {
 	repostService.SetEntitlement(entitlementService)
 	growthService := growthservice.NewService(db, tokenManager, telemetryRecorder)
 	postImportService := postimportservice.NewService(db, tokenManager)
+	if cfg.ImportedAnalyticsRefreshEnabled {
+		analyticsService.SetImportedRefresh(postImportService)
+	}
 	registerReadProvider := newReadProviderRegistrar(cfg.DisabledProviders, analyticsService, postImportService)
 	notificationService := notifications.NewService(db, notifications.Options{
 		EmailDelivery: authMailSender, Encryptor: tokenEncryptor, PublicURL: cfg.PublicURL,

@@ -77,6 +77,7 @@
 	import {
 		accountFeaturesQueryOptions,
 		accountProvidersQueryOptions,
+		analyticsQueryKeys,
 		featureQueryKeys,
 		OpenPostQueryError,
 		openPostQueryKeys,
@@ -701,6 +702,7 @@
 				});
 				if (featErr) throw new Error(featErr.detail ?? m.account_setup_error_load_failed());
 				if (!actorIsCurrent(identity)) return;
+				queryClient.removeQueries({ queryKey: analyticsQueryKeys.all(workspaceID) });
 				await queryClient.invalidateQueries({ queryKey: featureQueryKeys.all(workspaceID) });
 				await queryClient.invalidateQueries({
 					queryKey: openPostQueryKeys.accounts(workspaceID),

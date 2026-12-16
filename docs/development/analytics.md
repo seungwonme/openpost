@@ -8,13 +8,14 @@ This page is for contributors changing analytics collection, storage, or present
 
 `platform.AnalyticsAdapter` is optional and declares account and OpenPost-managed content support plus required scopes. Its methods return normalized counters. Missing keys mean “not reported”; zero means the provider returned a measured zero. Every metric carries a unit, aggregation meaning, provider source, and reporting period where applicable.
 
-The workspace dashboard and its content totals cover OpenPost publications. The [native post library](native-post-imports.md) separately stores opted-in imports from the provider. An operator can measure those posts on demand without creating publications or changing dashboard totals. The publishing `platform.Adapter` remains unchanged. `platform.CommentAdapter`, `platform.EngagementAdapter`, and `platform.MessagingAdapter` stay separate from analytics. Each read path has its own access checks, cursors, data limits, and audit records.
+The workspace dashboard reports OpenPost publications and posts from the [native post library](native-post-imports.md) separately. Measuring a provider import never creates a publication, changes published-content totals or makes that post eligible for repurposing. The publishing `platform.Adapter` remains unchanged. `platform.CommentAdapter`, `platform.EngagementAdapter`, and `platform.MessagingAdapter` stay separate from analytics. Each read path has its own access checks, cursors, data limits, and audit records.
 
 ## Persistence
 
 - `analytics_account_snapshots` stores immutable normalized account measurements.
 - `analytics_rendition_snapshots` stores one total per published Rendition. Thread segment IDs are collected together and OpenPost's own replies are removed from reply totals.
 - `analytics_sync_states` stores the latest metrics, collection status, safe error code, last attempt and success, next due time, and unchanged streak.
+- Within that table, `imported_post` records the latest observation for each imported post ID. The separate `imported_report` row holds the account reservation and retry deadline. A first successful read with no counters marks the post's metrics as unavailable. A later empty or missing result preserves any previous measurements and their original observation time.
 
 Snapshots include workspace and provider identity for scoped queries and deletion. Raw provider payloads, remote media, access tokens, bot credentials, and webhook secrets are intentionally discarded.
 
@@ -32,6 +33,10 @@ The sweep uniqueness rule applies to pending sweeps. A running sweep can queue i
 
 ## API and UI
 
+For a self-hosted instance, `OPENPOST_IMPORTED_ANALYTICS_REFRESH_ENABLED=true` allows a successful account sync to measure up to three eligible imported posts per account in a rolling 24-hour window. The import and analytics choices must both be enabled. The worker prioritizes unmeasured posts and then rotates older measurements. The next update also depends on the account sync cadence.
+
+The first result page includes a separate `imported` summary and up to 500 read-only items in the requested order. Account, date and workspace filters apply before the summary. The UI displays ten at a time. Narrow the selection for larger libraries. Publication exports, trends, highlights and repurpose actions keep their original scope. The UI refreshes local results after queue admission and checks again while `pending_syncs` reports due or running jobs in the current workspace.
+
 `GET /api/v1/analytics` serves stored data and prunes expired YouTube cache entries. The account, sort, range, and offset are bound into the opaque next cursor. It returns flat content references for OpenPost publications, metric metadata, and server-owned insights calculated before content pagination. Account growth remains explicitly account-wide. Page reads never call a provider.
 
 `POST /api/v1/analytics/refresh` requires editor access and reconsiders collection without bypassing provider gates. `POST /api/v1/analytics/repurpose` accepts a Workspace ID, discriminated content reference, and range in the request body. It recomputes bounded evidence and returns a fresh local composer handoff without writing a Publication, changing the source, or calling an AI provider.
@@ -48,11 +53,21 @@ openpost imported-analytics --workspace-id "$WORKSPACE_ID" --account-id "$SOCIAL
 openpost imported-analytics --workspace-id "$WORKSPACE_ID" --account-id "$SOCIAL_ACCOUNT_ID" --retention
 ```
 
-- The first example measures one imported post. Imports must already be enabled. See [native post imports](native-post-imports.md) for the separate history and ongoing collection opt-in. A page contains at most ten posts, newest first.
+- The first example measures one imported post and saves eligible metrics for the dashboard. Imports and analytics must already be enabled. See [native post imports](native-post-imports.md) for the separate history and ongoing collection opt-in. A page contains at most ten posts, newest first.
 - The second reads Instagram or YouTube account breakdowns independently of post imports. Instagram reports reach, follow changes and profile link taps by category over 30 days and available follower demographics for this month. YouTube reports daily activity, traffic sources, countries, subscription status and viewer demographics for the previous 30 complete Pacific calendar days.
 - The third reads the retention curve for one imported YouTube video from publication through observation. It reports segment watch ratios, relative retention, starts, stops and impressions where available. This mode accepts a cursor and has a fixed page size of one.
-- Continue with `--after` and the returned `next_after` only after a successful page. An empty cursor ends the list. Stop on errors, check the status and respect `retry_at`. Provider rate limits block manual and scheduled analytics for the same account. Imported reports share an account reservation. They return JSON without saving report rows or access tokens in the analytics tables. Keep any exported data private and apply the provider's retention rules to copies.
+- Continue with `--after` and the returned `next_after` only after a successful page. An empty cursor ends the list. Stop on errors, check the status and respect `retry_at`. Provider rate limits block manual and scheduled analytics for the same account. Imported reports share an account reservation. The dashboard stores only recognized post metrics and their metadata. It excludes revenue, advertising metrics, account breakdowns and retention curves from imported posts. Keep any exported data private and apply the provider's retention rules to copies.
 - YouTube revenue is optional and disabled by default. The server needs `OPENPOST_YOUTUBE_MONETARY_ANALYTICS_ENABLED=true`, an eligible channel and its explicit monetary grant. The dashboard formats `usd_micros` as USD. Raw export amounts retain the unit in the metric metadata. Account exports preserve their first six columns and append measured fields, metadata and collection issues.
+
+### Store a previous post report
+
+Use a trusted copy of a previous operator report for the same account. The command accepts a single JSON page from standard input, up to 1 MiB. It makes no provider requests, refreshes no credentials and leaves retry deadlines intact.
+
+```sh
+openpost imported-analytics --workspace-id "$WORKSPACE_ID" --account-id "$SOCIAL_ACCOUNT_ID" --store-report < report.json
+```
+
+The server verifies current account access, import and analytics settings, provider scopes, post identities, publication times and measurement periods. The original files are unsigned, so these checks cannot authenticate the provider's original values. Use only reports produced by your own installation. Expired YouTube rows and observations are rejected. A malformed page rolls back as a unit. Successful rows from a `rate_limited` page are usable. The command returns `stored` and `skipped` counts. Replaying an older or duplicate observation cannot overwrite a newer measurement.
 
 ### YouTube Reporting API
 

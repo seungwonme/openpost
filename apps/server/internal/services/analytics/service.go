@@ -20,6 +20,7 @@ import (
 	"github.com/openpost/backend/internal/platform"
 	"github.com/openpost/backend/internal/services/dataretention"
 	"github.com/openpost/backend/internal/services/organizationguard"
+	"github.com/openpost/backend/internal/services/postimport"
 	"github.com/openpost/backend/internal/services/providerreadiness"
 	"github.com/openpost/backend/internal/services/providerwrite"
 	"github.com/openpost/backend/internal/services/usage"
@@ -54,6 +55,7 @@ type Service struct {
 	sources          map[string]platform.AnalyticsAdapter
 	now              func() time.Time
 	featureGate      FeatureGate
+	importedRefresh  *postimport.Service
 	readiness        *providerreadiness.Service
 	usage            *usage.Service
 	cursorSigningKey []byte
@@ -453,7 +455,16 @@ func (s *Service) syncAccount(ctx context.Context, accountID string) error {
 	if err != nil {
 		return s.recordFailure(ctx, subjectAccount, account.ID, account, adapter, err)
 	}
-	return s.recordSuccess(ctx, subjectAccount, account.ID, account, "", "", values, metadata, accountCadence)
+	return s.recordAccountSuccess(ctx, account, values, metadata)
+}
+
+func (s *Service) recordAccountSuccess(ctx context.Context, account models.SocialAccount, values platform.AnalyticsValues, metadata map[string]platform.AnalyticsMetricMetadata) error {
+	if err := s.recordSuccess(ctx, subjectAccount, account.ID, account, "", "", values, metadata, accountCadence); err != nil {
+		return err
+	}
+	// A secondary measurement must never cause a successful account read to retry.
+	s.refreshImportedPosts(ctx, account)
+	return nil
 }
 
 //nolint:gocyclo // Sync keeps feature, readiness, scope, identity, and provider failure gates before one read.

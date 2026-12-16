@@ -11716,6 +11716,38 @@ export interface components {
             id: string;
             name: string;
         };
+        ImportedContent: {
+            account_id: string;
+            /** Format: date-time */
+            collected_at?: string;
+            /** Format: int64 */
+            engagement?: number;
+            excerpt: string;
+            external_url?: string;
+            id: string;
+            metric_metadata: {
+                [key: string]: components["schemas"]["AnalyticsMetricMetadata"];
+            };
+            metrics: {
+                [key: string]: number;
+            };
+            platform: string;
+            /** Format: date-time */
+            published_at: string;
+            status: string;
+            title: string;
+            username: string;
+            visibility?: components["schemas"]["ContentVisibility"];
+        };
+        ImportedOverview: {
+            engagement: components["schemas"]["MetricSummary"];
+            items: components["schemas"]["ImportedContent"][] | null;
+            /** Format: int64 */
+            measured: number;
+            /** Format: int64 */
+            total: number;
+            visibility: components["schemas"]["MetricSummary"];
+        };
         ImportedPostResponse: {
             external_id: string;
             external_url: string;
@@ -13436,9 +13468,12 @@ export interface components {
             /** Format: date-time */
             generated_at: string;
             highlights: components["schemas"]["ContentOverview"][] | null;
+            imported?: components["schemas"]["ImportedOverview"];
             insights: components["schemas"]["Insight"][] | null;
             /** Format: date-time */
             last_synced_at?: string;
+            /** Format: int64 */
+            pending_syncs?: number;
             performance: components["schemas"]["AccountPerformance"][] | null;
             publication_next_cursor?: string;
             /** Format: int64 */

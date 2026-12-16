@@ -2,7 +2,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
 import { QueryClientProvider } from '@tanstack/svelte-query';
 import { tick } from 'svelte';
-import { postImportQueryKey } from '@openpost/query-catalog';
+import { analyticsQueryKeys, postImportQueryKey } from '@openpost/query-catalog';
 import { client } from '$lib/api/client';
 import { queryClient } from '$lib/query/client';
 import PostImportSettings from './post-import-settings.svelte';
@@ -35,8 +35,14 @@ it('opts an account into native post imports from account settings', async () =>
 		{ wrapper: QueryClientProvider, wrapperProps: { client: queryClient } }
 	);
 	await expect.element(screen.getByText('No imported posts yet.')).toBeVisible();
+	const report = analyticsQueryKeys.overview('workspace-1', { days: 30 });
+	const other = analyticsQueryKeys.overview('workspace-2', { days: 30 });
+	queryClient.setQueryData(report, 'old report');
+	queryClient.setQueryData(other, 'other report');
 	await screen.getByRole('button', { name: 'Turn on' }).click();
 	await expect.element(screen.getByRole('button', { name: 'Turn off' })).toBeVisible();
+	expect(queryClient.getQueryData(report)).toBeUndefined();
+	expect(queryClient.getQueryData(other)).toBe('other report');
 	expect(putMock).toHaveBeenCalledWith('/accounts/{account_id}/post-imports', {
 		params: { path: { account_id: 'account-1' } },
 		body: { workspace_id: 'workspace-1', enabled: true }
