@@ -314,6 +314,7 @@ func (s *Service) ListImportedPage(ctx context.Context, workspaceID, accountID, 
 	limit = min(max(1, limit), 100)
 	var posts []models.ImportedPost
 	query := s.db.NewSelect().Model(&posts).
+		Where("origin = ?", platform.ImportedPostOriginExternal).
 		Where("workspace_id = ?", strings.TrimSpace(workspaceID)).
 		Where("social_account_id = ?", strings.TrimSpace(accountID))
 	if cursor != "" {
@@ -782,6 +783,16 @@ func (s *Service) commitPage(ctx context.Context, account models.SocialAccount, 
 		finishSync(&next, coverageStatus(page.Coverage), now)
 	}
 	err := s.db.RunInTx(ctx, &sql.TxOptions{}, func(txCtx context.Context, tx bun.Tx) error {
+		if account.Platform == "threads" && len(page.RepostIDs) > 0 {
+			_, err := tx.NewUpdate().Model((*models.ImportedPost)(nil)).
+				Set("origin = ?, updated_at = ?", platform.ImportedPostOriginRepost, now).
+				Where("workspace_id = ? AND social_account_id = ? AND platform = ?", account.WorkspaceID, account.ID, account.Platform).
+				Where("origin = ? AND provider_post_id IN (?)", platform.ImportedPostOriginExternal, bun.List(page.RepostIDs)).
+				Exec(txCtx)
+			if err != nil {
+				return fmt.Errorf("classify imported reposts: %w", err)
+			}
+		}
 		for _, item := range page.Items {
 			if item.PublishedAt.IsZero() || (state.HistoryPhase != historyRunning && !item.PublishedAt.After(state.ImportWatermark)) {
 				continue

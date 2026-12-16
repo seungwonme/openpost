@@ -26,10 +26,11 @@ import (
 	"github.com/uptrace/bun"
 )
 
-const importedReportUsage = "       openpost imported-analytics --workspace-id UUID --account-id UUID [--store-report | --enable-history | --account-insights | --thumbnail-reach | --create-reach-job | [--retention | --limit 1..10] [--after UUID]]\n" +
+const importedReportUsage = "       openpost imported-analytics --workspace-id UUID --account-id UUID [--store-report | --enable-history | --recheck-threads-reposts | --account-insights | --thumbnail-reach | --create-reach-job | [--retention | --limit 1..10] [--after UUID]]\n" +
 	"       Post reports save eligible measurements for the workspace dashboard.\n" +
 	"       --store-report reads one previous post report from stdin without contacting a provider.\n" +
 	"       --enable-history queues a one-time history import. For a new account it also enables daily imports of future posts. It respects an explicit opt-out.\n" +
+	"       --recheck-threads-reposts queues a fresh pass over completed Threads history to classify reposts and import missing originals.\n" +
 	"       --account-insights reads account breakdowns for Instagram or YouTube.\n" +
 	"       --thumbnail-reach reads the latest available YouTube thumbnail report.\n" +
 	"       --create-reach-job requests daily YouTube thumbnail reports if the channel has no active job.\n" +
@@ -38,8 +39,9 @@ const importedReportUsage = "       openpost imported-analytics --workspace-id U
 
 type importedReportOptions struct {
 	analytics.ImportedReportRequest
-	enableHistory bool
-	storeReport   bool
+	enableHistory  bool
+	recheckReposts bool
+	storeReport    bool
 }
 
 func parseImportedReport(args []string) (importedReportOptions, error) {
@@ -55,6 +57,7 @@ func parseImportedReport(args []string) (importedReportOptions, error) {
 	flags.BoolVar(&options.CreateReachJob, "create-reach-job", false, "Create YouTube daily reach reports when missing")
 	flags.BoolVar(&options.Retention, "retention", false, "Read audience retention for one imported YouTube video")
 	flags.BoolVar(&options.AccountInsights, "account-insights", false, "Read account breakdowns only")
+	flags.BoolVar(&options.recheckReposts, "recheck-threads-reposts", false, "Recheck completed Threads history for reposts")
 	flags.BoolVar(&options.enableHistory, "enable-history", false, "Import this account's history once and enable ongoing imports of future posts")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || !options.validFlags(args) {
 		return importedReportOptions{}, errors.New(processUsage)
@@ -87,7 +90,11 @@ func (o importedReportOptions) validFlags(args []string) bool {
 		}
 		seen[name] = true
 	}
-	exclusive := map[string]bool{"store-report": o.storeReport, "account-insights": o.AccountInsights, "enable-history": o.enableHistory, "thumbnail-reach": o.ThumbnailReach, "create-reach-job": o.CreateReachJob}
+	exclusive := map[string]bool{
+		"store-report": o.storeReport, "account-insights": o.AccountInsights,
+		"enable-history": o.enableHistory, "recheck-threads-reposts": o.recheckReposts,
+		"thumbnail-reach": o.ThumbnailReach, "create-reach-job": o.CreateReachJob,
+	}
 	for flagName, enabled := range exclusive {
 		if seen[flagName] {
 			return len(seen) == 3 && enabled
@@ -177,8 +184,12 @@ func runImportedReportWithInput(db *bun.DB, cfg *config.Config, encryptor *crypt
 			"stored": stored, "skipped": len(report.Posts) - stored,
 		})
 	}
-	if options.enableHistory {
-		state, err := imports.EnableHistory(ctx, options.WorkspaceID, options.AccountID)
+	if options.enableHistory || options.recheckReposts {
+		request := imports.EnableHistory
+		if options.recheckReposts {
+			request = imports.RecheckThreadsReposts
+		}
+		state, err := request(ctx, options.WorkspaceID, options.AccountID)
 		if err != nil {
 			return err
 		}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/openpost/backend/internal/jobregistry"
 	"github.com/openpost/backend/internal/models"
 	"github.com/openpost/backend/internal/platform"
 )
@@ -90,6 +91,46 @@ func (s *Service) requestHistory(ctx context.Context, state *models.PostImportSt
 	} else if err != nil {
 		return nil, err
 	}
+	return s.enqueueRequestedHistory(ctx, state, now)
+}
+
+// RecheckThreadsReposts requests a fresh pass over an already completed
+// Threads history. Only an idle, successful checkpoint may be rescheduled.
+// Rotate its ID to fence stale pages and keep the activation and read budget.
+func (s *Service) RecheckThreadsReposts(ctx context.Context, workspaceID, accountID string) (*models.PostImportState, error) {
+	account, err := s.CheckReadAccess(ctx, workspaceID, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if account.Platform != "threads" {
+		return nil, errors.New("repost recheck requires a Threads account")
+	}
+	state, err := s.Status(ctx, workspaceID, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if !state.Enabled {
+		return nil, ErrImportsDisabled
+	}
+	now := s.now().UTC()
+	result, err := s.db.NewUpdate().Model((*models.PostImportState)(nil)).
+		Set("id = ?, history_phase = ?, status = ?", uuid.NewString(), historyRunning, string(platform.NativePostPartial)).
+		Set("next_eligible_at = NULL, updated_at = ?", now).
+		Where("id = ? AND workspace_id = ? AND social_account_id = ? AND platform = ?", state.ID, workspaceID, accountID, account.Platform).
+		Where("enabled = ? AND import_watermark = ? AND history_phase = ?", true, state.ImportWatermark, historyComplete).
+		Where("status = ? AND cursor = '' AND failure_code = '' AND cycle_started_at IS NULL", string(platform.NativePostComplete)).
+		Where("NOT EXISTS (SELECT 1 FROM jobs WHERE type = ? AND dedupe_key = ? AND status IN (?, ?))",
+			JobTypeSync, accountID, jobregistry.StatusPending, jobregistry.StatusProcessing).
+		Exec(ctx)
+	if err := importUpdateResult(result, err); errors.Is(err, errImportChanged) {
+		return nil, errors.New("recheck requires an idle Threads import with completed history and no outstanding errors")
+	} else if err != nil {
+		return nil, err
+	}
+	return s.enqueueRequestedHistory(ctx, state, now)
+}
+
+func (s *Service) enqueueRequestedHistory(ctx context.Context, state *models.PostImportState, now time.Time) (*models.PostImportState, error) {
 	updated, err := s.Status(ctx, state.WorkspaceID, state.SocialAccountID)
 	if err != nil {
 		return nil, err

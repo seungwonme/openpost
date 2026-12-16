@@ -281,3 +281,27 @@ func TestOverviewPendingSyncsAreDueAndWorkspaceScoped(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, overview.PendingSyncs)
 }
+
+func TestThreadsRepostExcludedBeforeTotalsAndReportPaging(t *testing.T) {
+	ctx := t.Context()
+	s, imports, adapter, account, req := reportFixture(t, "threads")
+	importedOverviewMeasurement(t, s, account, "c", `{"views":42}`)
+	_, err := s.db.NewUpdate().Model((*models.ImportedPost)(nil)).
+		Set("origin = ?", platform.ImportedPostOriginRepost).Where("id = ?", "c").Exec(ctx)
+	require.NoError(t, err)
+	overview, err := s.Overview(ctx, req.WorkspaceID, 30)
+	require.NoError(t, err)
+	require.NotNil(t, overview.Imported)
+	require.Equal(t, 2, overview.Imported.Total)
+	require.Zero(t, overview.Imported.Measured)
+	_, limit, err := s.importedRefreshPage(ctx, account, s.now())
+	require.NoError(t, err)
+	require.Equal(t, 2, limit)
+	report, err := s.ImportedReport(ctx, imports, req)
+	require.NoError(t, err)
+	require.Empty(t, report.NextAfter)
+	require.Len(t, adapter.received, 2)
+	for _, read := range adapter.received {
+		require.NotContains(t, read.ExternalIDs, "remote-c")
+	}
+}

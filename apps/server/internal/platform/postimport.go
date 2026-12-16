@@ -18,10 +18,12 @@ const (
 )
 
 // ImportedPostOriginExternal marks content authored outside OpenPost. The
-// imported-posts library stores only external rows; OpenPost-published
-// content stays in publications and renditions. This marker is the loop guard:
-// imported rows are read-only and never enter publishing flows.
-const ImportedPostOriginExternal = "external"
+// library and analytics show external originals only. Older confirmed reposts
+// stay in storage so reclassification never deletes an imported record.
+const (
+	ImportedPostOriginExternal = "external"
+	ImportedPostOriginRepost   = "repost"
+)
 
 type NativePostStatus string
 
@@ -92,6 +94,9 @@ type NativePostItem struct {
 }
 
 type NativePostPage struct {
+	// RepostIDs identify the account's own reshare objects, never their targets.
+	// Only previously imported records can be reclassified by these IDs.
+	RepostIDs  []string
 	Items      []NativePostItem
 	NextCursor string
 	Coverage   NativePostStatus

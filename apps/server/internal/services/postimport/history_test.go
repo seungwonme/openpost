@@ -456,3 +456,71 @@ func TestHistoryRechecksAuthorizationAfterRefreshAndBeforeEachPage(t *testing.T)
 		})
 	}
 }
+
+func TestRecheckThreadsRepostsUsesExistingWorkerAndKeepsRecords(t *testing.T) {
+	ctx := t.Context()
+	db := newPostImportTestDB(t)
+	account := seedPostImportAccount(t, db, "threads", "owner", "")
+	s := NewService(db, &stubTokenSource{token: "token"})
+	now := time.Date(2026, 10, 7, 5, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	image := nativePostItem("image", "", "2026-10-02T06:00:00Z")
+	facade := nativePostItem("share", "", "2026-10-03T06:00:00Z")
+	reader := &nativeReaderFixture{pages: map[string]platform.NativePostPage{
+		"": {Items: []platform.NativePostItem{image, facade}, Coverage: platform.NativePostComplete},
+	}}
+	s.SetProvider(account.Platform, reader)
+	recheck := func() (*models.PostImportState, error) {
+		return s.RecheckThreadsReposts(ctx, account.WorkspaceID, account.ID)
+	}
+	_, err := recheck()
+	require.Error(t, err, "cannot activate a new account")
+	_, err = s.EnableHistory(ctx, account.WorkspaceID, account.ID)
+	require.NoError(t, err)
+	require.NoError(t, s.SyncAccount(ctx, account.WorkspaceID, account.ID))
+	before := loadImportState(t, db, account.ID)
+	require.Equal(t, historyComplete, before.HistoryPhase)
+	_, err = recheck()
+	require.Error(t, err, "a pending import must finish first")
+	_, err = db.ExecContext(ctx, "UPDATE jobs SET status = 'completed' WHERE type = ? AND dedupe_key = ?", JobTypeSync, account.ID)
+	require.NoError(t, err)
+	_, err = db.NewInsert().Model(&models.ImportedPost{
+		ID: "other", WorkspaceID: account.WorkspaceID, SocialAccountID: "another-account", Platform: "threads",
+		ProviderPostID: facade.ProviderPostID, PublishedAt: facade.PublishedAt,
+		Origin: platform.ImportedPostOriginExternal, FirstSeenAt: now, LastSeenAt: now,
+	}).Exec(ctx)
+	require.NoError(t, err)
+	now = now.Add(time.Minute)
+	reader.pages = map[string]platform.NativePostPage{
+		"":     {RepostIDs: []string{"share", "new-share"}, NextCursor: "more", Coverage: platform.NativePostPartial},
+		"more": {Items: []platform.NativePostItem{image}, Coverage: platform.NativePostComplete},
+	}
+	state, err := recheck()
+	require.NoError(t, err)
+	require.NotEqual(t, before.ID, state.ID)
+	require.Equal(t, historyRunning, state.HistoryPhase)
+	require.Equal(t, before.ReadBudgetUsed, state.ReadBudgetUsed)
+	require.True(t, before.ImportWatermark.Equal(state.ImportWatermark))
+	_, err = recheck()
+	require.Error(t, err)
+	require.ErrorIs(t, s.commitPage(ctx, account, &before, reader.pages[""], now), errImportChanged)
+	visible, err := s.ListImported(ctx, account.WorkspaceID, account.ID, 10)
+	require.NoError(t, err)
+	require.Len(t, visible, 2, "stale page must roll back reclassification")
+	require.NoError(t, s.SyncAccount(ctx, account.WorkspaceID, account.ID))
+	after := loadImportState(t, db, account.ID)
+	require.Equal(t, historyComplete, after.HistoryPhase)
+	require.Equal(t, before.ReadBudgetUsed+2, after.ReadBudgetUsed)
+	require.Equal(t, 2, countImported(t, db, account.ID))
+	visible, cursor, err := s.ListImportedPage(ctx, account.WorkspaceID, account.ID, "", 1)
+	require.NoError(t, err)
+	require.Empty(t, cursor)
+	require.Len(t, visible, 1)
+	require.Equal(t, image.ProviderPostID, visible[0].ProviderPostID)
+	other, err := s.ListImported(ctx, account.WorkspaceID, "another-account", 10)
+	require.NoError(t, err)
+	require.Len(t, other, 1)
+	require.NoError(t, s.Disable(ctx, account.WorkspaceID, account.ID))
+	_, err = recheck()
+	require.ErrorIs(t, err, ErrImportsDisabled)
+}

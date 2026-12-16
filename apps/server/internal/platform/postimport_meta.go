@@ -35,7 +35,8 @@ type nativeGraphPost struct {
 	Owner struct {
 		ID string `json:"id"`
 	} `json:"owner"`
-	IsReply      bool `json:"is_reply"`
+	MediaType    string `json:"media_type"`
+	IsReply      bool   `json:"is_reply"`
 	RepostedPost *struct {
 		ID string `json:"id"`
 	} `json:"reposted_post"`
@@ -62,7 +63,7 @@ func (f *FacebookAdapter) NativePostSupport() NativePostSupport {
 }
 
 func (t *ThreadsAdapter) ListNativePosts(ctx context.Context, token string, input NativePostRequest) (NativePostPage, error) {
-	return listNativeGraphPosts(ctx, token, input, "https://graph.threads.net/v1.0/"+url.PathEscape(input.AccountID)+"/threads", "id,text,timestamp,permalink,owner,is_reply,reposted_post", providerThreads)
+	return listNativeGraphPosts(ctx, token, input, "https://graph.threads.net/v1.0/"+url.PathEscape(input.AccountID)+"/threads", "id,text,timestamp,permalink,owner,is_reply,reposted_post,media_type", providerThreads)
 }
 func (i *InstagramAdapter) ListNativePosts(ctx context.Context, token string, input NativePostRequest) (NativePostPage, error) {
 	return listNativeGraphPosts(ctx, token, input, i.graphURL(url.PathEscape(input.AccountID)+"/media"), "id,caption,timestamp,permalink", providerInstagram)
@@ -102,6 +103,19 @@ func listNativeGraphPosts(ctx context.Context, token string, input NativePostReq
 		return page, err
 	}
 	for _, post := range result.Data {
+		// A repost facade can omit its nested original. Never infer a repost
+		// from an empty caption or the absence of insight counters.
+		if provider == providerThreads && (post.MediaType == "REPOST_FACADE" || post.RepostedPost != nil) {
+			if post.Owner.ID == "" || post.Owner.ID == input.AccountID {
+				item, err := NormalizeNativePostItem(NativePostItem{
+					ProviderPostID: post.ID, PublishedAt: ProviderTime(post.Timestamp), Origin: ImportedPostOriginExternal,
+				})
+				if err == nil && item.PublishedAt.After(input.PublishedAfter) {
+					page.RepostIDs = append(page.RepostIDs, item.ProviderPostID)
+				}
+			}
+			continue
+		}
 		if !nativeGraphOriginal(post, input.AccountID, provider) {
 			continue
 		}
