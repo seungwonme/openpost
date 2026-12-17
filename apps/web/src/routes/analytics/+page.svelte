@@ -591,6 +591,7 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 			day: 'numeric',
 			hour: '2-digit',
 			minute: '2-digit',
+			timeZoneName: 'short',
 			timeZone: workspaceCtx.settings.timezone || 'UTC'
 		}).format(new Date(value));
 	}
