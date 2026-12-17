@@ -88,7 +88,9 @@ describe('Imported analytics', () => {
 					expect(rows[0].querySelector('time')?.dateTime).toBe(measured.published_at);
 
 					const toggle = screen.getByRole('button', { name: /Native post 1/ });
-					(toggle.element() as HTMLElement).focus();
+					const toggleButton = toggle.element();
+					if (!(toggleButton instanceof HTMLButtonElement)) throw new Error('Expected a button');
+					toggleButton.focus();
 					await userEvent.keyboard('{Enter}');
 					await expect.element(toggle).toHaveAttribute('aria-expanded', 'true');
 					await expect.element(screen.getByText('12.45%')).toBeVisible();
@@ -121,9 +123,7 @@ describe('Imported analytics', () => {
 		const screen = render(AnalyticsImportedPosts, { imported });
 		try {
 			await expect.element(screen.getByRole('region', { name: '가져온 게시물' })).toBeVisible();
-			await expect
-				.element(screen.getByText(/위 합계는 OpenPost에서 발행한 게시물만/))
-				.toBeVisible();
+			await expect.element(screen.getByText(/OpenPost 외부에서 발행한 게시물/)).toBeVisible();
 			await expect.element(screen.getByText(/게시물 2건 중 1건/)).toBeVisible();
 			await screen.getByRole('button', { name: /자세히 보기 Native post 1/ }).click();
 			await expect.element(screen.getByText(/평균 시청 비율/)).toBeVisible();
@@ -153,7 +153,9 @@ describe('Imported analytics', () => {
 		await expect.element(screen.getByText('Showing 10 of 501 results')).toBeVisible();
 		expect(document.querySelectorAll('article')).toHaveLength(10);
 		const more = screen.getByRole('button', { name: 'Load more' });
-		(more.element() as HTMLElement).focus();
+		const moreButton = more.element();
+		if (!(moreButton instanceof HTMLButtonElement)) throw new Error('Expected a button');
+		moreButton.focus();
 		await userEvent.keyboard('{Enter}');
 		await expect.element(screen.getByText('Native post 11')).toBeVisible();
 		await expect.element(screen.getByRole('button', { name: /Native post 11/ })).toHaveFocus();

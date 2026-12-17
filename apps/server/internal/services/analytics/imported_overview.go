@@ -90,29 +90,85 @@ type importedIdentity struct {
 	ExternalID string
 }
 
-// A provider receipt can finish after the native import. Match the same
-// account-scoped identities as the import worker, even outside the date range.
+// Older reconnects could leave published receipts on an inactive row.
+// Match the provider destination, never the username or the OAuth grant,
+// which can both change. Only selected active accounts receive the aliases.
+func (s *Service) importReceiptOwners(ctx context.Context, workspaceID string, ids []string, accounts map[string]models.SocialAccount) (map[string][]string, error) {
+	type destination struct{ platform, remoteID, instance, adapter string }
+	key := func(a models.SocialAccount) destination {
+		return destination{a.Platform, a.AccountID, a.InstanceURL, platform.AccountProviderKey(a.Platform, a.InstanceURL, a.CapabilityState)}
+	}
+	owners := make(map[string][]string, len(ids))
+	selected := make(map[destination][]string, len(ids))
+	remoteIDs := make([]string, 0, len(ids))
+	for _, id := range ids {
+		account := accounts[id]
+		owners[id] = []string{id}
+		if !account.IsActive || account.WorkspaceID != workspaceID || strings.TrimSpace(account.AccountID) == "" {
+			continue
+		}
+		dest := key(account)
+		selected[dest] = append(selected[dest], id)
+		remoteIDs = append(remoteIDs, dest.remoteID)
+		if account.Platform == "youtube" {
+			// Use the same workspace-bound identifier as the reconnect flow.
+			dest.remoteID = dataretention.RetiredYouTubeIdentity(workspaceID, account.AccountID)
+			selected[dest] = append(selected[dest], id)
+			remoteIDs = append(remoteIDs, dest.remoteID)
+		}
+	}
+	if len(remoteIDs) == 0 {
+		return owners, nil
+	}
+	var previous []models.SocialAccount
+	err := s.db.NewSelect().Model(&previous).Column("id", "platform", "account_id", "instance_url", "capability_state_json").
+		Where("workspace_id = ? AND is_active = ? AND account_id IN (?)", workspaceID, false, bun.List(remoteIDs)).Scan(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load previous analytics destinations: %w", err)
+	}
+	for _, old := range previous {
+		if current := selected[key(old)]; len(current) > 0 {
+			owners[old.ID] = current
+		}
+	}
+	return owners, nil
+}
+
+// A provider receipt can finish after the native import. Both the dashboard
+// and report pages must exclude it, even outside the selected date range.
 func (s *Service) managedImportIdentities(ctx context.Context, workspaceID string, ids []string, accounts map[string]models.SocialAccount) (map[importedIdentity]bool, error) {
-	var receipts []importedIdentity
-	err := s.db.NewRaw(`
-		SELECT r.social_account_id AS account_id, r.external_id FROM renditions r
+	owners, err := s.importReceiptOwners(ctx, workspaceID, ids, accounts)
+	if err != nil {
+		return nil, err
+	}
+	receiptIDs := make([]string, 0, len(owners))
+	for id := range owners {
+		receiptIDs = append(receiptIDs, id)
+	}
+	var receipts []struct{ AccountID, ExternalID, Platform string }
+	err = s.db.NewRaw(`
+		SELECT r.social_account_id AS account_id, r.external_id, r.platform FROM renditions r
 		JOIN publications p ON p.id = r.publication_id
 		WHERE p.workspace_id = ? AND r.social_account_id IN (?) AND r.external_id <> ''
 		UNION ALL
-		SELECT r.social_account_id, seg.external_id FROM rendition_segments seg
+		SELECT r.social_account_id, seg.external_id, r.platform FROM rendition_segments seg
 		JOIN renditions r ON r.id = seg.rendition_id JOIN publications p ON p.id = r.publication_id
 		WHERE p.workspace_id = ? AND r.social_account_id IN (?) AND seg.external_id <> ''
 		UNION ALL
-		SELECT social_account_id, external_id FROM provider_deliveries
+		SELECT social_account_id, external_id, provider FROM provider_deliveries
 		WHERE workspace_id = ? AND social_account_id IN (?) AND external_id <> ''`,
-		workspaceID, bun.List(ids), workspaceID, bun.List(ids), workspaceID, bun.List(ids)).Scan(ctx, &receipts)
+		workspaceID, bun.List(receiptIDs), workspaceID, bun.List(receiptIDs), workspaceID, bun.List(receiptIDs)).Scan(ctx, &receipts)
 	if err != nil {
 		return nil, fmt.Errorf("load published analytics identities: %w", err)
 	}
 	owned := make(map[importedIdentity]bool, len(receipts))
 	for _, receipt := range receipts {
-		receipt.ExternalID = platform.NativePostPublishedIdentity(accounts[receipt.AccountID].Platform, receipt.ExternalID)
-		owned[receipt] = true
+		externalID := platform.NativePostPublishedIdentity(receipt.Platform, receipt.ExternalID)
+		for _, id := range owners[receipt.AccountID] {
+			if accounts[id].Platform == receipt.Platform && externalID != "" {
+				owned[importedIdentity{id, externalID}] = true
+			}
+		}
 	}
 	return owned, nil
 }

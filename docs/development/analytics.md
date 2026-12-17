@@ -8,7 +8,11 @@ This page is for contributors changing analytics collection, storage, or present
 
 `platform.AnalyticsAdapter` is optional and declares account and OpenPost-managed content support plus required scopes. Its methods return normalized counters. Missing keys mean “not reported”; zero means the provider returned a measured zero. Every metric carries a unit, aggregation meaning, provider source, and reporting period where applicable.
 
-The workspace dashboard reports OpenPost publications and posts from the [native post library](native-post-imports.md) separately. Measuring a provider import never creates a publication, changes published-content totals or makes that post eligible for repurposing. The publishing `platform.Adapter` remains unchanged. `platform.CommentAdapter`, `platform.EngagementAdapter`, and `platform.MessagingAdapter` stay separate from analytics. Each read path has its own access checks, cursors, data limits, and audit records.
+The web dashboard opens with all networks selected. The source selector combines the filtered OpenPost destination count and [native post library](native-post-imports.md) count or shows either source separately. A publication sent to two accounts contributes two posts. The API still exposes `publication_total` for distinct authored publications. Measuring an import never creates a publication or makes that post eligible for repurposing.
+
+The header adds visibility, engagement and their measured counts from the full server summaries after provider identity reconciliation. It never derives totals from the visible page. Missing observations display as a dash. The date filter selects posts by publication date and the cards show their latest available cumulative measurements. Followers belong to accounts and count once across sources. A partial follower delta shows how many selected accounts supplied a comparison. Imported posts have no daily series. The chart labels the scope of OpenPost changes, and the imported view omits the publication chart and publication-only actions.
+
+The publishing `platform.Adapter` remains unchanged. `platform.CommentAdapter`, `platform.EngagementAdapter`, and `platform.MessagingAdapter` stay separate from analytics. Each read path has its own access checks, cursors, data limits, and audit records.
 
 ## Persistence
 
