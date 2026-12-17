@@ -300,3 +300,27 @@ func TestGrowthRanksOnlyTheFiveFastestPositiveRates(t *testing.T) {
 	require.Nil(t, summary.NextSyncAt)
 	require.Nil(t, summary.LastCollectedAt)
 }
+
+func TestImportedNextCollectionIncludesPendingFirstRead(t *testing.T) {
+	ctx := t.Context()
+	s, imports, _, account, req := reportFixture(t, "threads")
+	s.SetImportedRefresh(imports)
+	now := s.now().UTC().Truncate(time.Microsecond)
+	s.now = func() time.Time { return now }
+	next := now.Add(4 * time.Minute)
+	require.NoError(t, s.ScheduleSweep(ctx, next))
+	importedOverviewMeasurement(t, s, account, "a", `{"views":100}`)
+	overview, err := s.Overview(ctx, req.WorkspaceID, 30)
+	require.NoError(t, err)
+	require.NotNil(t, overview.Growth)
+	require.Equal(t, &next, overview.Growth.Imported.NextSyncAt)
+	require.Equal(t, &next, overview.Growth.All.NextSyncAt)
+	retry := now.Add(3 * time.Hour)
+	_, err = s.db.NewUpdate().Model((*models.PostImportState)(nil)).
+		Set("status=?, next_eligible_at=?", platform.NativePostRateLimited, retry).
+		Where("social_account_id=?", account.ID).Exec(ctx)
+	require.NoError(t, err)
+	blocked, err := s.Overview(ctx, req.WorkspaceID, 30)
+	require.NoError(t, err)
+	require.Equal(t, &retry, blocked.Growth.Imported.NextSyncAt)
+}

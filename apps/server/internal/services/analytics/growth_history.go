@@ -2,11 +2,15 @@ package analytics
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
 
+	"github.com/openpost/backend/internal/jobregistry"
+	"github.com/openpost/backend/internal/models"
 	"github.com/openpost/backend/internal/platform"
 	"github.com/openpost/backend/internal/services/dataretention"
 )
@@ -45,6 +49,22 @@ func (s *Service) loadManagedGrowth(ctx context.Context, workspaceID string, con
 }
 
 func (s *Service) loadImportedGrowth(ctx context.Context, workspaceID string, subjects []growthSubject, items []ImportedContent, dashboard *Overview) error {
+	// New or overdue posts can run on the next scheduled sweep. Ignoring
+	// them would incorrectly report the next cold post's deadline.
+	if s.importedRefresh != nil && len(subjects) > 0 {
+		var sweep models.Job
+		err := s.db.NewSelect().Model(&sweep).Column("run_at").
+			Where("type=? AND status=? AND run_at>?", JobTypeSweep, jobregistry.StatusPending, dashboard.GeneratedAt).
+			Order("run_at ASC").Limit(1).Scan(ctx)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("read next analytics sweep: %w", err)
+		}
+		for i := range subjects {
+			if sweep.RunAt.After(subjects[i].next) {
+				subjects[i].next = sweep.RunAt.UTC()
+			}
+		}
+	}
 	visible := make(map[string]*ImportedContent, len(items))
 	for i := range items {
 		visible[items[i].ID] = &items[i]
@@ -87,8 +107,11 @@ func (s *Service) collectGrowth(ctx context.Context, workspaceID string, now tim
 }
 
 func (s *Service) importedNextSync(subject growthSubject, history growthSeries, now time.Time) time.Time {
-	if !s.adaptiveProvider(subject.platform) || subject.attempted.IsZero() || subject.attempted.After(now) {
+	if !s.adaptiveProvider(subject.platform) || subject.importBlocked || subject.attempted.After(now) {
 		return time.Time{}
+	}
+	if subject.attempted.IsZero() {
+		return subject.next
 	}
 	delay := importedPostDelay(now.Sub(subject.published), history.rising(now), false, subject.unavailable || subject.attempted.After(subject.collected))
 	next := subject.attempted.Add(delay)

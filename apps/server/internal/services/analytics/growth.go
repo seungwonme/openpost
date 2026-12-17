@@ -55,6 +55,7 @@ type GrowthPost struct {
 }
 
 type growthSubject struct {
+	importBlocked                          bool
 	unavailable                            bool
 	id, accountID, platform, publicationID string
 	username, title, externalURL           string
@@ -122,6 +123,7 @@ func (row importedOverviewRow) growthSubject(item ImportedContent) growthSubject
 	}
 	if row.ImportStatus == string(platform.NativePostPermissionRequired) || row.ImportStatus == string(platform.NativePostUnsupported) ||
 		row.ReportStatus == string(platform.AnalyticsStatusPermissionRequired) || row.ReportStatus == string(platform.AnalyticsStatusUnsupported) {
+		subject.importBlocked = true
 		return subject
 	}
 	subject.attempted = row.LastAttemptedAt
