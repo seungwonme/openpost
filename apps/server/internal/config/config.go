@@ -161,6 +161,8 @@ type Config struct {
 	DisableTikTokDisplayAPI         bool
 	YouTubeMonetaryAnalytics        bool
 	ImportedAnalyticsRefreshEnabled bool
+	AnalyticsSupplementalEnabled    bool
+	AnalyticsReachEnabled           bool
 
 	ProviderApps                  []platform.AppConfig
 	ConnectorsFile                string
@@ -373,6 +375,8 @@ func Load() *Config {
 		ThreadsRedirectURI:              oauthRedirectFromFrontend("THREADS_REDIRECT_URI", "", frontendURL, "/api/v1/accounts/threads/callback"),
 		DisableTikTokDisplayAPI:         getEnvBoolWithAliases(false, "OPENPOST_DISABLE_TIKTOK_DISPLAY_API"),
 		YouTubeMonetaryAnalytics:        getEnvBoolWithAliases(false, "OPENPOST_YOUTUBE_MONETARY_ANALYTICS_ENABLED"),
+		AnalyticsSupplementalEnabled:    edition == EditionSelfHost && getEnvBoolWithAliases(false, "OPENPOST_ANALYTICS_SUPPLEMENTAL_ENABLED"),
+		AnalyticsReachEnabled:           edition == EditionSelfHost && getEnvBoolWithAliases(false, "OPENPOST_ANALYTICS_REACH_ENABLED"),
 		ImportedAnalyticsRefreshEnabled: edition == EditionSelfHost && getEnvBoolWithAliases(false, "OPENPOST_IMPORTED_ANALYTICS_REFRESH_ENABLED"),
 		DisabledProviders:               parseStringList(getEnvDefault("OPENPOST_DISABLED_PROVIDERS", "")),
 		ProviderCertificationEnforced:   getEnvBoolWithAliases(false, "OPENPOST_PROVIDER_CERTIFICATION_ENFORCED"),

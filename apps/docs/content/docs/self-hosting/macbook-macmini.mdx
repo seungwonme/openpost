@@ -257,6 +257,22 @@ docker compose restart openpost
 curl -fsS http://127.0.0.1:18081/api/v1/ready
 ```
 
+### Schedule analytics
+
+Set `OPENPOST_IMPORTED_ANALYTICS_REFRESH_ENABLED=true` for hourly profiles,
+discovery about every 30 minutes and age-based post measurements. Enable
+imports and analytics for each connected account. A manual refresh covers
+the workspace and keeps the last saved values visible during collection.
+The worker skips recently checked posts and respects provider cooldowns.
+
+To retain private Instagram audience and YouTube traffic and retention
+snapshots, also set `OPENPOST_ANALYTICS_SUPPLEMENTAL_ENABLED=true`.
+For channels that already have thumbnail reporting jobs, set
+`OPENPOST_ANALYTICS_REACH_ENABLED=true` to read the daily reports. These
+additional snapshots expire in 22 days. Recreate the service for changed
+environment settings to take effect. Use the analytics overview to check
+last collection and upcoming checks, then verify the stored timestamps.
+
 ### Check analytics for a connected account
 
 Check the selected account's Analytics setting and grant before making an

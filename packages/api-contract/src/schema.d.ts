@@ -8799,6 +8799,7 @@ export interface components {
             error_message?: string;
             excerpt: string;
             external_url?: string;
+            growth?: components["schemas"]["PostGrowth"];
             /** Format: date-time */
             last_synced_at?: string;
             measurements: {
@@ -11044,6 +11045,44 @@ export interface components {
             Handle: string;
             RemoteID: string;
         };
+        GrowthOverview: {
+            all: components["schemas"]["GrowthSummary"];
+            imported: components["schemas"]["GrowthSummary"];
+            managed: components["schemas"]["GrowthSummary"];
+        };
+        GrowthPost: {
+            /** Format: int64 */
+            day?: number;
+            external_url?: string;
+            /** Format: int64 */
+            first_day?: number;
+            /** Format: int64 */
+            first_hour?: number;
+            /** Format: int64 */
+            first_six_hours?: number;
+            /** Format: int64 */
+            hour?: number;
+            id: string;
+            platform: string;
+            title: string;
+            username: string;
+            /** Format: double */
+            views_per_hour: number;
+            /** @enum {string} */
+            visibility_metric: "views" | "impressions";
+            /** Format: int64 */
+            week?: number;
+        };
+        GrowthSummary: {
+            day: components["schemas"]["MetricSummary"];
+            hour: components["schemas"]["MetricSummary"];
+            /** Format: date-time */
+            last_collected_at?: string;
+            /** Format: date-time */
+            next_sync_at?: string;
+            rising: components["schemas"]["GrowthPost"][] | null;
+            week: components["schemas"]["MetricSummary"];
+        };
         "Health-checkResponse": {
             /**
              * Format: uri
@@ -11724,6 +11763,7 @@ export interface components {
             engagement?: number;
             excerpt: string;
             external_url?: string;
+            growth?: components["schemas"]["PostGrowth"];
             id: string;
             metric_metadata: {
                 [key: string]: components["schemas"]["AnalyticsMetricMetadata"];
@@ -13467,6 +13507,7 @@ export interface components {
             follower_series: components["schemas"]["SeriesPoint"][] | null;
             /** Format: date-time */
             generated_at: string;
+            growth?: components["schemas"]["GrowthOverview"];
             highlights: components["schemas"]["ContentOverview"][] | null;
             imported?: components["schemas"]["ImportedOverview"];
             insights: components["schemas"]["Insight"][] | null;
@@ -13635,6 +13676,24 @@ export interface components {
             retry_after?: number;
             status: string;
             token?: string;
+        };
+        PostGrowth: {
+            /** Format: int64 */
+            day?: number;
+            /** Format: int64 */
+            first_day?: number;
+            /** Format: int64 */
+            first_hour?: number;
+            /** Format: int64 */
+            first_six_hours?: number;
+            /** Format: int64 */
+            hour?: number;
+            /** Format: double */
+            views_per_hour?: number;
+            /** @enum {string} */
+            visibility_metric: "views" | "impressions";
+            /** Format: int64 */
+            week?: number;
         };
         PostImportOverviewResponse: {
             /**

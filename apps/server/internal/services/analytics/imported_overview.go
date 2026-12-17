@@ -28,6 +28,7 @@ type ImportedOverview struct {
 
 // ImportedContent is read-only and cannot become a publication reference.
 type ImportedContent struct {
+	Growth         *PostGrowth                                 `json:"growth,omitempty"`
 	ID             string                                      `json:"id"`
 	AccountID      string                                      `json:"account_id"`
 	Platform       string                                      `json:"platform"`
@@ -174,10 +175,13 @@ func (s *Service) managedImportIdentities(ctx context.Context, workspaceID strin
 }
 
 type importedOverviewRow struct {
-	ID, AccountID, Platform, ProviderPostID string
-	Title, Excerpt, ExternalURL             string
-	PublishedAt, LastSuccessAt              time.Time
-	Status, MetricsJSON, MetricMetadataJSON string
+	ID, AccountID, Platform, ProviderPostID   string
+	Title, Excerpt, ExternalURL               string
+	PublishedAt, LastSuccessAt                time.Time
+	Status, MetricsJSON, MetricMetadataJSON   string
+	ImportWatermark, LastAttemptedAt, RetryAt time.Time
+	ImportStatus, ReportStatus                string
+	NextEligibleAt                            time.Time
 }
 
 func (s *Service) loadImportedOverview(ctx context.Context, workspaceID string, accounts map[string]models.SocialAccount, options OverviewOptions, overview *Overview) (*ImportedOverview, error) {
@@ -194,8 +198,11 @@ func (s *Service) loadImportedOverview(ctx context.Context, workspaceID string, 
 		ColumnExpr("p.id, p.social_account_id AS account_id, p.platform, p.provider_post_id, p.external_url, p.published_at").
 		ColumnExpr("substr(p.title, 1, 256) AS title, substr(p.text, 1, 400) AS excerpt").
 		ColumnExpr("st.status, st.metrics_json, st.metric_metadata_json, st.last_success_at").
+		ColumnExpr("st.last_attempted_at, opt.import_watermark, opt.status AS import_status, opt.next_eligible_at, report.status AS report_status, report.next_sync_at AS retry_at").
 		Join("JOIN social_accounts AS a ON a.id = p.social_account_id AND a.workspace_id = p.workspace_id AND a.platform = p.platform AND a.is_active = ?", true).
 		Join("JOIN post_import_states AS opt ON opt.social_account_id = p.social_account_id AND opt.workspace_id = p.workspace_id AND opt.platform = p.platform AND opt.enabled = ?", true).
+		Join(`LEFT JOIN analytics_sync_states AS report ON report.subject_type = ? AND report.subject_id = p.social_account_id
+			AND report.workspace_id = p.workspace_id AND report.social_account_id = p.social_account_id AND report.platform = p.platform`, importedReportSubject).
 		Join(`LEFT JOIN analytics_sync_states AS st ON st.subject_type = ? AND st.subject_id = p.id
 			AND st.workspace_id = p.workspace_id AND st.social_account_id = p.social_account_id AND st.platform = p.platform
 			AND (p.platform <> 'youtube' OR st.last_success_at IS NULL OR st.last_success_at > ?)`, subjectImportedPost, cutoff).
@@ -212,6 +219,7 @@ func (s *Service) loadImportedOverview(ctx context.Context, workspaceID string, 
 	}
 	defer rows.Close()
 	var summary ImportedOverview
+	var subjects []growthSubject
 	for rows.Next() {
 		var row importedOverviewRow
 		if err := s.db.ScanRow(ctx, rows, &row); err != nil {
@@ -224,12 +232,17 @@ func (s *Service) loadImportedOverview(ctx context.Context, workspaceID string, 
 		if row.PublishedAt.Before(overview.RangeStart) {
 			overview.RangeStart = row.PublishedAt
 		}
-		summary.add(row.content(accounts[row.AccountID].AccountUsername), options.Sort)
+		item := row.content(accounts[row.AccountID].AccountUsername)
+		subjects = append(subjects, row.growthSubject(item))
+		summary.add(item, options.Sort)
 	}
 	if err := rows.Err(); err != nil || summary.Total == 0 {
 		return nil, err
 	}
 	summary.rank(options.Sort)
+	if err := s.loadImportedGrowth(ctx, workspaceID, subjects, summary.Items, overview); err != nil {
+		return nil, err
+	}
 	return &summary, nil
 }
 

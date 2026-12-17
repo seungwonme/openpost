@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -57,10 +58,11 @@ type TokenSource interface {
 }
 
 type Service struct {
-	db       *bun.DB
-	tokens   TokenSource
-	now      func() time.Time
-	maxPages int
+	db              *bun.DB
+	tokens          TokenSource
+	now             func() time.Time
+	maxPages        int
+	adaptiveRefresh atomic.Bool
 
 	providersMu sync.RWMutex
 	providers   map[string]platform.Adapter
@@ -152,7 +154,15 @@ func (s *Service) policy(provider string) Policy {
 	policy, ok := s.policies[provider]
 	s.policiesMu.RUnlock()
 	if !ok {
-		return DefaultPolicy(provider)
+		policy = DefaultPolicy(provider)
+		if s.discoveryCadence(provider) == discoveryInterval {
+			// 48 first-page checks per UTC day, plus room for continuations.
+			// A YouTube first page reserves three provider requests.
+			policy.ReadRequestsPerDay = 64
+			if provider == "youtube" {
+				policy.ReadRequestsPerDay *= 3
+			}
+		}
 	}
 	return policy
 }
@@ -377,9 +387,8 @@ func (s *Service) ReadOverview(ctx context.Context, workspaceID, accountID, curs
 func (s *Service) EnqueueDue(ctx context.Context) (int, error) {
 	now := s.now().UTC()
 	var states []models.PostImportState
-	if err := s.db.NewSelect().Model(&states).
+	if err := s.dueImports(s.db.NewSelect().Model(&states), now).
 		Where("enabled = ?", true).
-		Where("(next_eligible_at IS NULL OR next_eligible_at <= ?)", now).
 		Where("social_account_id IN (SELECT id FROM social_accounts WHERE is_active = ?)", true).
 		Where("social_account_id NOT IN (SELECT dedupe_key FROM jobs WHERE type = ? AND status IN (?, ?))", JobTypeSync, jobregistry.StatusPending, jobregistry.StatusProcessing).
 		Order("next_eligible_at ASC").
@@ -495,6 +504,7 @@ func (s *Service) SyncAccount(ctx context.Context, workspaceID, accountID string
 			return s.recordOutcome(ctx, prepared.state, platform.NativePostPartial, "published_identity_pending", "An OpenPost publication is still resolving its provider identity. Import will retry without guessing authorship.", now.Add(15*time.Minute), now)
 		}
 		page.Items = filterOwnPosts(page.Items, prepared.ownPostIDs)
+		page.Revalidated = filterOwnPosts(page.Revalidated, prepared.ownPostIDs)
 		if err := s.commitPage(ctx, prepared.account, prepared.state, page, now); err != nil {
 			return err
 		}
@@ -503,7 +513,7 @@ func (s *Service) SyncAccount(ctx context.Context, workspaceID, accountID string
 			return nil
 		}
 	}
-	prepared.state.NextEligibleAt = now.Add(routineCadence)
+	prepared.state.NextEligibleAt = now.Add(s.discoveryCadence(prepared.account.Platform))
 	if prepared.state.HistoryPhase == historyRunning {
 		// Continue on the next worker sweep while the daily budget permits.
 		prepared.state.NextEligibleAt = now
@@ -557,11 +567,14 @@ func (s *Service) recheckPageAccess(ctx context.Context, prepared *syncPreparati
 		return false, s.recordOutcome(ctx, prepared.state, platform.NativePostPermissionRequired,
 			"grant_unavailable", "Reconnect this account with permission to read posts.", now.Add(permissionRetry), now)
 	}
+	if blocked, err := s.discoveryBlocked(ctx, current, now); err != nil || blocked {
+		return false, err
+	}
 	prepared.account = current
 	return true, nil
 }
 
-func finishSync(state *models.PostImportState, coverage platform.NativePostStatus, now time.Time) {
+func (s *Service) finishSync(state *models.PostImportState, coverage platform.NativePostStatus, now time.Time) {
 	state.Cursor = ""
 	state.InitialFinishedAt = coalesceTime(state.InitialFinishedAt, now)
 	state.LastSuccessAt = coalesceTime(state.CycleStartedAt, now)
@@ -569,7 +582,7 @@ func finishSync(state *models.PostImportState, coverage platform.NativePostStatu
 	state.Status = string(coverage)
 	state.FailureCode = ""
 	state.FailureMessage = ""
-	state.NextEligibleAt = now.Add(routineCadence)
+	state.NextEligibleAt = now.Add(s.discoveryCadence(state.Platform))
 	switch state.HistoryPhase {
 	case historyQueued:
 		state.HistoryPhase = historyRunning
@@ -664,11 +677,11 @@ func (s *Service) loadImportEligibility(ctx context.Context, workspaceID, accoun
 	if allowed, err := s.checkImportProvider(ctx, account, state, revoked, policy, now); err != nil || !allowed {
 		return account, state, policy, false, err
 	}
-	if state.NextEligibleAt.After(now) {
-		return account, state, policy, false, nil
+	if due, err := s.discoveryDue(ctx, state, now); err != nil || !due {
+		return account, state, policy, false, err
 	}
-	if state.HistoryPhase != historyRunning && state.Cursor == "" && !state.InitialFinishedAt.IsZero() && state.LastSuccessAt.Add(routineCadence).After(now) {
-		return account, state, policy, false, nil
+	if blocked, err := s.discoveryBlocked(ctx, account, now); err != nil || blocked {
+		return account, state, policy, false, err
 	}
 	return account, state, policy, true, nil
 }
@@ -685,7 +698,7 @@ func (s *Service) checkImportProvider(ctx context.Context, account models.Social
 		return false, s.recordOutcome(ctx, state, platform.NativePostUnsupported,
 			"native_read_not_configured", "The provider is unavailable for historical imports.", now.Add(routineCadence), now)
 	}
-	if policy.ReadRequestsPerDay == 0 {
+	if policy.ReadRequestsPerDay <= 0 {
 		return false, s.recordOutcome(ctx, state, platform.NativePostCostLimited,
 			"provider_read_budget_disabled", "Native reads are disabled by the provider read-cost policy.", nextUTCDay(now), now)
 	}
@@ -769,9 +782,7 @@ func (s *Service) openPostPublishedIDs(ctx context.Context, account models.Socia
 	return own, nil
 }
 
-// The final page, including its empty cursor, is durable only together with
-// the successful checkpoint. A failed checkpoint rolls back every page row.
-func (s *Service) commitPage(ctx context.Context, account models.SocialAccount, state *models.PostImportState, page platform.NativePostPage, now time.Time) error {
+func (s *Service) pageCheckpoint(state *models.PostImportState, page platform.NativePostPage, now time.Time) models.PostImportState {
 	next := *state
 	next.Cursor = strings.TrimSpace(page.NextCursor)
 	next.Status = string(platform.NativePostPartial)
@@ -780,9 +791,26 @@ func (s *Service) commitPage(ctx context.Context, account models.SocialAccount, 
 	next.LastAttemptedAt = now
 	next.UpdatedAt = now
 	if next.Cursor == "" {
-		finishSync(&next, coverageStatus(page.Coverage), now)
+		s.finishSync(&next, coverageStatus(page.Coverage), now)
+	} else if s.sampleFirstPage(state, now) {
+		next.Cursor = ""
+		next.CycleStartedAt = time.Time{}
+		next.NextEligibleAt = now.Add(discoveryInterval)
 	}
+	return next
+}
+
+// The final page, including its empty cursor, is durable only together with
+// the successful checkpoint. A failed checkpoint rolls back every page row.
+func (s *Service) commitPage(ctx context.Context, account models.SocialAccount, state *models.PostImportState, page platform.NativePostPage, now time.Time) error {
+	next := s.pageCheckpoint(state, page, now)
+	renew := account.Platform == "youtube" && s.adaptiveRefresh.Load()
 	err := s.db.RunInTx(ctx, &sql.TxOptions{}, func(txCtx context.Context, tx bun.Tx) error {
+		if renew {
+			if err := renewYouTubeInventory(txCtx, tx, account, page.Revalidated, now); err != nil {
+				return err
+			}
+		}
 		if account.Platform == "threads" && len(page.RepostIDs) > 0 {
 			_, err := tx.NewUpdate().Model((*models.ImportedPost)(nil)).
 				Set("origin = ?, updated_at = ?", platform.ImportedPostOriginRepost, now).
@@ -818,9 +846,7 @@ func (s *Service) commitPage(ctx context.Context, account models.SocialAccount, 
 				CreatedAt:        now,
 				UpdatedAt:        now,
 			}
-			if _, err := tx.NewInsert().Model(row).
-				On("CONFLICT (social_account_id, provider_post_id) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at, updated_at = EXCLUDED.updated_at").
-				Exec(txCtx); err != nil {
+			if err := storeObservation(txCtx, tx, row, renew); err != nil {
 				return fmt.Errorf("store imported post: %w", err)
 			}
 			next.InitialItemsSeen++
@@ -833,6 +859,17 @@ func (s *Service) commitPage(ctx context.Context, account models.SocialAccount, 
 	}
 	*state = next
 	return nil
+}
+
+func storeObservation(ctx context.Context, tx bun.Tx, row *models.ImportedPost, renew bool) error {
+	upsert := tx.NewInsert().Model(row).On("CONFLICT (social_account_id, provider_post_id) DO UPDATE").
+		Set("last_seen_at = EXCLUDED.last_seen_at, updated_at = EXCLUDED.updated_at")
+	if renew {
+		upsert = upsert.Set("title = EXCLUDED.title, text = EXCLUDED.text, external_url = EXCLUDED.external_url, published_at = EXCLUDED.published_at").
+			Where("?TableAlias.workspace_id = EXCLUDED.workspace_id AND ?TableAlias.platform = EXCLUDED.platform AND ?TableAlias.origin = EXCLUDED.origin")
+	}
+	_, err := upsert.Exec(ctx)
+	return err
 }
 
 // reserveBudget spends read budget for the current UTC day. The budget is a

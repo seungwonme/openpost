@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -85,15 +86,26 @@ func (y *YouTubeAdapter) ListNativePosts(ctx context.Context, token string, inpu
 	if err != nil {
 		return NativePostPage{}, classifyNativePostError(err)
 	}
-	for _, video := range videos.Items {
-		if !video.isPublishedBy(input.AccountID) {
+	appendYouTubeVideos(&page, input, ids, videos.Items)
+	return page, nil
+}
+
+func appendYouTubeVideos(page *NativePostPage, input NativePostRequest, ids []string, videos []nativeYouTubeVideo) {
+	var prior NativePostPage
+	for _, video := range videos {
+		if !slices.Contains(ids, video.ID) || !video.isPublishedBy(input.AccountID) {
 			continue
 		}
 		// Playlist insertion time is not a video's publication time. The videos
 		// resource also handles older uploads made public after activation.
-		appendNativePost(&page, input, NativePostItem{ProviderPostID: video.ID, Title: video.Snippet.Title, Text: video.Snippet.Description, PublishedAt: ProviderTime(video.Snippet.PublishedAt), ExternalURL: youtubeContentURL(video.ID)})
+		item := NativePostItem{ProviderPostID: video.ID, Title: video.Snippet.Title, Text: video.Snippet.Description, PublishedAt: ProviderTime(video.Snippet.PublishedAt), ExternalURL: youtubeContentURL(video.ID)}
+		if !item.PublishedAt.After(input.PublishedAfter) {
+			appendNativePost(&prior, NativePostRequest{}, item)
+			continue
+		}
+		appendNativePost(page, input, item)
 	}
-	return page, nil
+	page.Revalidated = prior.Items
 }
 
 func (y *YouTubeAdapter) nativeUploadsCursor(ctx context.Context, token string, input NativePostRequest) (nativeYouTubeCursor, error) {

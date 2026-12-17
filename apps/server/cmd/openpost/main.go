@@ -614,7 +614,9 @@ func main() {
 	growthService := growthservice.NewService(db, tokenManager, telemetryRecorder)
 	postImportService := postimportservice.NewService(db, tokenManager)
 	if cfg.ImportedAnalyticsRefreshEnabled {
+		postImportService.SetAdaptiveRefresh(true)
 		analyticsService.SetImportedRefresh(postImportService)
+		analyticsService.SetSupplementalReports(cfg.AnalyticsSupplementalEnabled, cfg.AnalyticsReachEnabled)
 	}
 	registerReadProvider := newReadProviderRegistrar(cfg.DisabledProviders, analyticsService, postImportService)
 	notificationService := notifications.NewService(db, notifications.Options{

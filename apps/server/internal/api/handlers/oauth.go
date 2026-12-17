@@ -3135,6 +3135,9 @@ func (h *OAuthHandler) DisconnectAccount(api huma.API) {
 			if updated != 1 {
 				return sql.ErrNoRows
 			}
+			if account.Platform == "instagram" {
+				return dataretention.PurgeSupplemental(txCtx, tx, time.Now().UTC(), account.WorkspaceID, account.ID)
+			}
 			if account.Platform == "youtube" {
 				return dataretention.RetireYouTubeAccount(txCtx, tx, time.Now().UTC(), account.WorkspaceID, account.ID)
 			}

@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -43,6 +44,7 @@ type nativeGraphPost struct {
 }
 
 type nativeGraphResponse struct {
+	Error  json.RawMessage   `json:"error"`
 	Data   []nativeGraphPost `json:"data"`
 	Paging struct {
 		Cursors struct {
@@ -84,12 +86,9 @@ func listNativeGraphPosts(ctx context.Context, token string, input NativePostReq
 	if !input.PublishedAfter.IsZero() {
 		query.Set("since", strconv.FormatInt(input.PublishedAfter.Unix(), 10))
 	}
-	result, err := DoBearerJSON[nativeGraphResponse](ctx, http.MethodGet, endpoint+"?"+query.Encode(), token, nil, "native posts")
+	result, err := readNativeGraphPage(ctx, endpoint+"?"+query.Encode(), token)
 	if err != nil {
-		return NativePostPage{}, classifyNativePostError(err)
-	}
-	if result == nil || result.Data == nil {
-		return NativePostPage{}, NewNativePostError(NativePostFailed, "empty_provider_response", 0)
+		return NativePostPage{}, err
 	}
 	next := ""
 	if result.Paging.Next != "" {
@@ -122,6 +121,20 @@ func listNativeGraphPosts(ctx context.Context, token string, input NativePostReq
 		appendNativePost(&page, input, NativePostItem{ProviderPostID: post.ID, IdentityAliases: nativeGraphIdentityAliases(provider, post), Text: firstNonEmptyString(post.Text, post.Caption, post.Message), ExternalURL: firstNonEmptyString(post.Permalink, post.PermalinkURL), PublishedAt: ProviderTime(firstNonEmptyString(post.Timestamp, post.CreatedTime))})
 	}
 	return page, nil
+}
+
+func readNativeGraphPage(ctx context.Context, endpoint, token string) (*nativeGraphResponse, error) {
+	result, err := DoBearerJSON[nativeGraphResponse](ctx, http.MethodGet, endpoint, token, nil, "native posts")
+	if err == nil {
+		err = metaGraphEmbeddedError(result.Error)
+	}
+	if err != nil {
+		return nil, classifyNativePostError(normalizeMetaAnalyticsError(err))
+	}
+	if result.Data == nil {
+		return nil, NewNativePostError(NativePostFailed, "empty_provider_response", 0)
+	}
+	return result, nil
 }
 
 func nativeGraphOriginal(post nativeGraphPost, accountID, provider string) bool {

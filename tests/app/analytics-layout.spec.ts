@@ -5,6 +5,54 @@ import { authenticatePage, createWorkspace, registerUser } from "./helpers";
 
 const platforms = ["x", "threads", "bluesky", "mastodon", "linkedin"];
 
+function growthFixture(sparse: boolean, updated: boolean) {
+  const missing = { value: 0, measured: 0 };
+  if (sparse) {
+    const empty = { hour: missing, day: missing, week: missing, rising: [] };
+    return { all: empty, managed: empty, imported: empty };
+  }
+  const managed = {
+    hour: { value: 0, measured: 4 },
+    day: { value: -12, measured: 7 },
+    week: missing,
+    rising: [],
+    last_collected_at: updated ? "2026-09-05T12:16:00Z" : "2026-09-05T11:55:00Z",
+    next_sync_at: updated ? "2026-09-05T12:31:00Z" : "2026-09-05T12:15:00Z",
+  };
+  const imported = {
+    hour: { value: updated ? 1527 : 1407, measured: 5 },
+    day: { value: 9024, measured: 17 },
+    week: { value: 56983, measured: 15 },
+    last_collected_at: updated ? "2026-09-05T12:23:00Z" : "2026-09-05T12:00:00Z",
+    next_sync_at: updated ? "2026-09-05T12:38:00Z" : "2026-09-05T12:45:00Z",
+    rising: [
+      {
+        id: "external-sample",
+        platform: "youtube",
+        username: "paperstudio",
+        title: "Mixing watercolor pigments",
+        visibility_metric: "views",
+        views_per_hour: 68,
+        hour: 68,
+        day: 218,
+        first_hour: 0,
+        first_six_hours: 137,
+        first_day: 218,
+      },
+    ],
+  };
+  return {
+    managed,
+    imported,
+    all: {
+      ...imported,
+      hour: { value: updated ? 1527 : 1407, measured: 9 },
+      day: { value: 9012, measured: 24 },
+      next_sync_at: managed.next_sync_at,
+    },
+  };
+}
+
 async function openSourceSummary(
   page: Page,
   request: APIRequestContext,
@@ -16,6 +64,9 @@ async function openSourceSummary(
   await authenticatePage(page, token);
   const account = { id: "sample-channel", platform: "youtube", username: "paperstudio" };
   const reads: string[] = [];
+  const refreshes: unknown[] = [];
+  let updated = false;
+  let queuedReads = 0;
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   const family = builtins.find((theme) => theme.id === "dither")!;
@@ -56,7 +107,8 @@ async function openSourceSummary(
   );
   await page.route("**/api/v1/analytics/refresh", (route) => {
     reads.push("refresh");
-    return route.fulfill({ json: { queued: 0 } });
+    refreshes.push(route.request().postDataJSON());
+    return route.fulfill({ json: { queued: 2 } });
   });
   const sample = {
     account_id: account.id,
@@ -70,10 +122,13 @@ async function openSourceSummary(
   };
   await page.route("**/api/v1/analytics?**", (route) => {
     reads.push(route.request().url());
+    const queued = refreshes.length > 0 && !updated;
+    if (queued) queuedReads++;
     return route.fulfill({
       json: {
         range_days: 30,
-        pending_syncs: 0,
+        pending_syncs: queued ? 2 : 0,
+        growth: growthFixture(sparse, updated),
         // A publication may have several destinations. The two samples below
         // deliberately represent only a fraction of the aggregate populations.
         publication_total: 11,
@@ -122,7 +177,16 @@ async function openSourceSummary(
   await expect(page.getByTestId("analytics-scope-all")).toHaveAttribute("aria-pressed", "true");
   await expect(page.locator("html")).toHaveAttribute("data-theme-scheme", scheme);
   await page.evaluate(() => document.fonts.ready);
-  return { reads, errors };
+  return {
+    reads,
+    errors,
+    workspaceID: workspace.id,
+    refreshes,
+    queuedReads: () => queuedReads,
+    finishRefresh() {
+      updated = true;
+    },
+  };
 }
 
 async function expectSourceTotals(
@@ -151,6 +215,40 @@ async function expectSourceTotals(
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 }
 
+async function expectPostGrowth(page: Page, scope: "all" | "managed" | "imported") {
+  const growth = page.getByTestId("analytics-growth");
+  await expect(growth).toBeVisible();
+  await expect(page.getByTestId("analytics-last-sync")).toHaveAttribute(
+    "datetime",
+    scope === "managed" ? "2026-09-05T11:55:00Z" : "2026-09-05T12:00:00Z",
+  );
+  await expect(page.getByTestId("analytics-next-sync")).toHaveAttribute(
+    "datetime",
+    scope === "imported" ? "2026-09-05T12:45:00Z" : "2026-09-05T12:15:00Z",
+  );
+  const hour = page.getByTestId("analytics-growth-hour");
+  const day = page.getByTestId("analytics-growth-day");
+  const week = page.getByTestId("analytics-growth-week");
+  const rising = page.getByTestId("analytics-growth-rising");
+  const coverage = { all: "9/51", managed: "4/14", imported: "5/37" };
+  await expect(hour).toContainText(`${coverage[scope]} measured`);
+  if (scope === "managed") {
+    await expect(hour.getByText("0", { exact: true })).toBeVisible();
+    await expect(day).toContainText("-12");
+    await expect(week.getByText("-", { exact: true })).toBeVisible();
+    await expect(rising).toHaveCount(0);
+  } else {
+    await expect(hour).toContainText("+1,407");
+    await expect(day).toContainText(scope === "all" ? "+9,012" : "+9,024");
+    await expect(week).toContainText("+56,983");
+    await expect(rising).toContainText("Mixing watercolor pigments");
+    await expect(rising).toContainText("+68/h");
+    const milestones = rising.getByTestId("analytics-growth-milestones");
+    await expect(milestones.locator("dd")).toHaveText(["0", "137", "218"]);
+  }
+  expect(await growth.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+}
+
 for (const scheme of ["light", "dark"] as const) {
   for (const width of [1280, 390, 320]) {
     test.describe(`analytics summary ${scheme} ${width}`, () => {
@@ -167,6 +265,7 @@ for (const scheme of ["light", "dark"] as const) {
       }, testInfo) => {
         const { reads, errors } = await openSourceSummary(page, request, scheme);
         await expectSourceTotals(page, "all", "1,234,567", "9,876", "51");
+        await expectPostGrowth(page, "all");
         const initialReads = [...reads];
         const controls = await page.getByTestId(/^analytics-scope-/).evaluateAll((buttons) =>
           buttons.map((button) => {
@@ -184,18 +283,24 @@ for (const scheme of ["light", "dark"] as const) {
         await managed.press("Enter");
         await expect(managed).toBeFocused();
         await expectSourceTotals(page, "managed", "34,567", "321", "14");
+        await expectPostGrowth(page, "managed");
 
         const imported = page.getByTestId("analytics-scope-imported");
         await imported.focus();
         await imported.press("Space");
         await expect(imported).toBeFocused();
         await expectSourceTotals(page, "imported", "1,200,000", "9,555", "37");
+        await expectPostGrowth(page, "imported");
         await expect(page.getByLabel("Sort content", { exact: true })).toBeVisible();
         await expect(page.getByTestId("analytics-imported-posts")).toBeVisible();
         await expect(page.getByTestId("analytics-export")).toHaveCount(0);
         await page.screenshot({ path: testInfo.outputPath("scope-imported.png") });
         await page.getByTestId("analytics-scope-all").click();
         await expectSourceTotals(page, "all", "1,234,567", "9,876", "51");
+        await expectPostGrowth(page, "all");
+        await page
+          .getByTestId("analytics-growth")
+          .screenshot({ path: testInfo.outputPath("growth.png") });
         expect(reads).toEqual(initialReads);
         expect(errors).toEqual([]);
       });
@@ -207,6 +312,10 @@ test("post source totals distinguish measured zero from missing", async ({ page,
   await page.emulateMedia({ reducedMotion: "reduce" });
   const { reads, errors } = await openSourceSummary(page, request, "light", true);
   await expectSourceTotals(page, "all", "0", "0", "51");
+  await expect(page.getByTestId("analytics-growth-empty")).toBeVisible();
+  await expect(page.getByTestId("analytics-growth-milestones")).toHaveCount(0);
+  await expect(page.getByTestId("analytics-last-sync")).toHaveCount(0);
+  await expect(page.getByTestId("analytics-next-sync")).toHaveCount(0);
   const initialReads = [...reads];
   await page.getByTestId("analytics-scope-managed").click();
   await expectSourceTotals(page, "managed", "0", null, "14");
@@ -214,6 +323,50 @@ test("post source totals distinguish measured zero from missing", async ({ page,
   await expectSourceTotals(page, "imported", null, "0", "37");
   expect(reads).toEqual(initialReads);
   expect(errors).toEqual([]);
+});
+
+test("post growth refresh keeps the last reading while workspace jobs are queued", async ({
+  page,
+  request,
+}, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 900 });
+  await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
+  const fixture = await openSourceSummary(page, request, "light");
+  await page.getByTestId("analytics-scope-imported").click();
+  await expectPostGrowth(page, "imported");
+  const refresh = page.getByTestId("analytics-refresh");
+  await expect(refresh).toHaveAccessibleName("Refresh workspace");
+  await refresh.focus();
+  await page.keyboard.press("Enter");
+  await expect.poll(fixture.queuedReads).toBeGreaterThan(0);
+  await expect(page.getByText("Workspace updates queued (2).", { exact: true })).toBeVisible();
+  await expect(refresh).toHaveAttribute("aria-busy", "true");
+  await expect(refresh).toBeFocused();
+  await expectPostGrowth(page, "imported");
+  await page.keyboard.press("Space");
+  await page.screenshot({ path: testInfo.outputPath("growth-queued.png") });
+
+  // The mutation acknowledges the queue. Only a later overview contains new observations.
+  fixture.finishRefresh();
+  await expect(page.getByTestId("analytics-last-sync")).toHaveAttribute(
+    "datetime",
+    "2026-09-05T12:23:00Z",
+    { timeout: 12_000 },
+  );
+  await expect(page.getByTestId("analytics-next-sync")).toHaveAttribute(
+    "datetime",
+    "2026-09-05T12:38:00Z",
+  );
+  await expect(page.getByTestId("analytics-growth-hour")).toContainText("+1,527");
+  await expect(page.getByTestId("analytics-scope-imported")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(refresh).toHaveAttribute("aria-busy", "false");
+  await expect(refresh).toBeFocused();
+  expect(fixture.refreshes).toEqual([{ workspace_id: fixture.workspaceID }]);
+  expect(fixture.errors).toEqual([]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
 test("native repurpose restores its authorized Workspace before resolving the source", async ({

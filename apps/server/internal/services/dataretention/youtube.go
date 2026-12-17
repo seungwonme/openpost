@@ -46,6 +46,9 @@ func PurgeYouTube(ctx context.Context, db bun.IDB, now time.Time, workspaceID, a
 			return nil
 		}
 	}
+	if err := PurgeSupplemental(ctx, db, now, workspaceID, accountID); err != nil {
+		return err
+	}
 	cutoff := now.Add(-YouTubeCacheAge)
 	for _, entry := range []struct {
 		model any
@@ -68,6 +71,9 @@ func PurgeYouTube(ctx context.Context, db bun.IDB, now time.Time, workspaceID, a
 		if _, err := q.Exec(ctx); err != nil {
 			return fmt.Errorf("purge YouTube cache: %w", err)
 		}
+	}
+	if err := purgeImportedAnalytics(ctx, db, now, workspaceID, accountID); err != nil {
+		return err
 	}
 	if err := clearYouTubeImportCursors(ctx, db, now, workspaceID, accountID); err != nil {
 		return err

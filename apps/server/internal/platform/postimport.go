@@ -94,6 +94,9 @@ type NativePostItem struct {
 }
 
 type NativePostPage struct {
+	// Revalidated holds provider-verified records outside the discovery
+	// window. They can update existing inventory only, never create a row.
+	Revalidated []NativePostItem
 	// RepostIDs identify the account's own reshare objects, never their targets.
 	// Only previously imported records can be reclassified by these IDs.
 	RepostIDs  []string

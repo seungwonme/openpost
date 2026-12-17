@@ -8,6 +8,8 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 <script lang="ts">
 	import { appBranding } from '$lib/app-branding.svelte';
 	import AnalyticsDateRange from '$lib/components/analytics-date-range.svelte';
+	import AnalyticsGrowth from '$lib/components/analytics-growth.svelte';
+	import AnalyticsGrowthPost, { sourceLink } from '$lib/components/analytics-growth-post.svelte';
 	import AnalyticsImportedPosts from '$lib/components/analytics-imported-posts.svelte';
 	import type { AnalyticsRangeDays } from '@openpost/query-catalog';
 	import { page } from '$app/state';
@@ -465,7 +467,10 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 			});
 			if (!reconciled || !analyticsRefreshViewIsCurrent(view)) return;
 			toastTone = 'success';
-			toastMessage = m.analytics_refresh_queued({ count: response.data.queued });
+			toastMessage =
+				response.data.queued > 0
+					? m.analytics_refresh_queued({ count: response.data.queued })
+					: m.analytics_refresh_none();
 		} catch {
 			if (analyticsRefreshViewIsCurrent(view)) {
 				toastTone = 'error';
@@ -1043,6 +1048,7 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 						</ul>
 					{/if}
 					<p>{m.analytics_metric_definitions()}</p>
+					<p>{m.analytics_refresh_scope()}</p>
 					{#if hasTrends}
 						<p>
 							{chartMetric === 'followers'
@@ -1064,20 +1070,26 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 
 		<Button
 			variant="outline"
-			size="icon-sm"
+			size="sm"
+			multiline
+			class="min-h-11 max-w-full py-1 [overflow-wrap:anywhere] md:min-h-8"
 			onclick={refreshAnalytics}
 			disabled={!overview || accounts.length === 0 || analyticsAllDisabled}
 			aria-busy={syncing}
 			aria-disabled={syncing || undefined}
-			aria-label={syncing ? m.analytics_refreshing() : m.analytics_refresh()}
-			title={syncing ? m.analytics_refreshing() : m.analytics_refresh()}
+			aria-describedby="analytics-refresh-description"
+			title={syncing ? m.analytics_refreshing() : m.analytics_refresh_scope()}
 			data-testid="analytics-refresh"
 		>
 			<ThemeIcon
 				role="refresh"
 				class={syncing ? 'size-4 animate-spin motion-reduce:animate-none' : 'size-4'}
 			/>
+			{m.analytics_refresh()}
 		</Button>
+		<span class="sr-only" id="analytics-refresh-description">
+			{syncing ? m.analytics_refreshing() : m.analytics_refresh_scope()}
+		</span>
 	</div>
 {/snippet}
 
@@ -1289,6 +1301,16 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 					{/if}
 				</p>
 			</section>
+
+			{#if overview?.growth && displayedSummary}
+				<AnalyticsGrowth
+					growth={overview.growth[postScope]}
+					total={displayedSummary.total}
+					scope={sources.find((source) => source.key === postScope)?.label ??
+						m.analytics_scope_all()}
+					{formatDateTime}
+				/>
+			{/if}
 
 			{#if hasTrends}
 				<section
@@ -1610,10 +1632,16 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 											</div>
 										</div>
 										{#if expanded}
+											{@const link = sourceLink(item.external_url)}
 											<div
 												id={`analytics-content-${id.replace(':', '-')}`}
 												class="border-t border-border bg-muted/20 px-4 py-3"
 											>
+												{#if item.growth}
+													<div class="pb-3">
+														<AnalyticsGrowthPost growth={item.growth} />
+													</div>
+												{/if}
 												{#if itemEvidence.length}
 													<div class="divide-y divide-border border-y border-border">
 														{#each itemEvidence as metric (metric.key)}
@@ -1674,9 +1702,9 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 														})}</span
 													>
 													{#if contentStatus(item)}<span>{contentStatus(item)}</span>{/if}
-													{#if item.external_url}
+													{#if link}
 														<Button
-															href={item.external_url}
+															href={link}
 															target="_blank"
 															rel="noreferrer"
 															variant="ghost"
@@ -1717,7 +1745,7 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 					{/if}
 				</section>
 			{/if}
-			{#if overview?.last_synced_at && postScope !== 'imported'}
+			{#if !overview?.growth && overview?.last_synced_at && postScope !== 'imported'}
 				<p class="text-xs text-muted-foreground">
 					{m.analytics_last_updated({ date: formatDateTime(overview.last_synced_at) })}
 				</p>

@@ -105,6 +105,7 @@ type ContentMeasurement struct {
 }
 
 type ContentOverview struct {
+	Growth             *PostGrowth                                 `json:"growth,omitempty"`
 	Visibility         *ContentVisibility                          `json:"visibility,omitempty"`
 	Reference          ContentReference                            `json:"reference"`
 	PublicationID      string                                      `json:"publication_id,omitempty"`
@@ -146,6 +147,7 @@ type PublicationOverview struct {
 }
 
 type Overview struct {
+	Growth              *GrowthOverview       `json:"growth,omitempty"`
 	Imported            *ImportedOverview     `json:"imported,omitempty"`
 	PendingSyncs        int                   `json:"pending_syncs,omitempty"`
 	VisibilityBreakdown []VisibilityBreakdown `json:"visibility_breakdown"`
@@ -274,7 +276,6 @@ func (s *Service) OverviewWithOptions(ctx context.Context, workspaceID string, d
 	result.Performance = buildAccountPerformance(allContent, selectedAccounts)
 	result.Takeaways = buildTakeaways(insightContent, selectedAccounts)
 	orderContentOverviews(allContent, options.Sort)
-	result.Highlights = buildHighlights(allContent, options.Sort)
 	result.ContentMetricKeys = measuredContentMetrics(allContent)
 	result.ContentTotal = len(allContent)
 	result.PublicationTotal = uniquePublicationCount(allContent)
@@ -284,20 +285,35 @@ func (s *Service) OverviewWithOptions(ctx context.Context, workspaceID string, d
 	result.Summary = contentSummary
 
 	if options.Unpaged {
+		result.Highlights = buildHighlights(allContent, options.Sort)
 		result.Content = allContent
 		result.Publications = buildPublicationOverviews(allContent)
 		return result, nil
 	}
+	return s.overviewPage(ctx, workspaceID, options, allContent, result)
+}
+
+func (s *Service) overviewPage(ctx context.Context, workspaceID string, options OverviewOptions, allContent []ContentOverview, result Overview) (Overview, error) {
+	// Sign only the ordered population. Time-dependent growth projections
+	// belong to the response and cannot invalidate a continuation cursor.
 	populationRevision := overviewPopulationRevision(allContent)
-	offset, err := s.decodeOverviewOffset(workspaceID, options, days, len(allContent), populationRevision)
+	offset, err := s.decodeOverviewOffset(workspaceID, options, result.RangeDays, len(allContent), populationRevision)
 	if err != nil {
 		return Overview{}, err
 	}
 	endIndex := min(offset+options.Limit, len(allContent))
 	result.Content = allContent[offset:endIndex]
+	targets := allContent
+	if result.Growth == nil {
+		targets = result.Content
+	}
+	if err := s.loadManagedGrowth(ctx, workspaceID, targets, result.GeneratedAt, result.Growth); err != nil {
+		return Overview{}, err
+	}
+	result.Highlights = buildHighlights(allContent, options.Sort)
 	result.Publications = buildPublicationOverviews(result.Content)
 	applyPublicationVisibility(result.Publications, allContent)
-	nextCursor := s.encodeOverviewNextCursor(workspaceID, offset, len(result.Content), len(allContent), options, days, populationRevision, now)
+	nextCursor := s.encodeOverviewNextCursor(workspaceID, offset, len(result.Content), len(allContent), options, result.RangeDays, populationRevision, result.GeneratedAt)
 	result.ContentNextCursor = nextCursor
 	result.PublicationNextCursor = nextCursor
 	return result, nil
@@ -335,12 +351,13 @@ func (s *Service) loadOverviewDashboard(ctx context.Context, workspaceID string,
 	if err != nil {
 		return err
 	}
+	result.Growth = newGrowthOverview()
 	result.Imported, err = s.loadImportedOverview(ctx, workspaceID, accounts, options, result)
 	return err
 }
 
 // Account and rendition jobs identify their subject in the payload. Scope
-// them through their owner and ignore malformed jobs and future retries.
+// them through their owner. Delayed import pages continue the same refresh.
 func (s *Service) pendingAnalyticsSyncs(ctx context.Context, workspaceID string, now time.Time) (int, error) {
 	subject := func(key string) string {
 		valid := "json_valid(job.payload)"
@@ -350,11 +367,11 @@ func (s *Service) pendingAnalyticsSyncs(ctx context.Context, workspaceID string,
 		return "CASE WHEN " + valid + " THEN " + database.JSONTextExpr(s.db, "job.payload", key) + " END"
 	}
 	count, err := s.db.NewSelect().Model((*models.Job)(nil)).
-		Where("job.status = ? OR (job.status = ? AND job.run_at <= ?)", jobregistry.StatusProcessing, jobregistry.StatusPending, now).
-		Where(`(job.type = ? AND EXISTS (SELECT 1 FROM social_accounts a WHERE a.workspace_id = ? AND a.id = `+subject("account_id")+`))
+		Where("job.status = ? OR (job.status = ? AND (job.run_at <= ? OR job.type = ?))", jobregistry.StatusProcessing, jobregistry.StatusPending, now, jobregistry.TypeAnalyticsImported).
+		Where(`(job.type IN (?, ?) AND EXISTS (SELECT 1 FROM social_accounts a WHERE a.workspace_id = ? AND a.id = `+subject("account_id")+`))
 			OR (job.type = ? AND EXISTS (SELECT 1 FROM renditions r JOIN publications p ON p.id = r.publication_id
 			    WHERE p.workspace_id = ? AND r.id = `+subject("rendition_id")+`))`,
-			JobTypeAccountSync, workspaceID, JobTypeRenditionSync, workspaceID).Count(ctx)
+			JobTypeAccountSync, jobregistry.TypeAnalyticsImported, workspaceID, JobTypeRenditionSync, workspaceID).Count(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("count pending analytics syncs: %w", err)
 	}

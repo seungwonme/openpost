@@ -84,6 +84,34 @@ func TestNativePostReadersAtHTTPBoundary(t *testing.T) {
 	}
 }
 
+func TestNativePostDiscoveryHonorsGraphReadLimits(t *testing.T) {
+	original := httpClient
+	t.Cleanup(func() { httpClient = original })
+	adapter := NewThreadsAdapter("", "", "")
+	calls := 0
+	httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		require.Equal(t, "graph.threads.net", req.URL.Host)
+		require.Equal(t, "/v1.0/profile/threads", req.URL.Path)
+		if calls == 1 {
+			response := jsonResponseWithStatus(req, http.StatusBadRequest, `{"error":{"code":4}}`)
+			response.Header.Set("Retry-After", "10800")
+			return response, nil
+		}
+		return jsonResponse(req, `{"data":[],"error":{"code":190}}`), nil
+	})}
+	for _, status := range []NativePostStatus{NativePostRateLimited, NativePostPermissionRequired} {
+		_, err := adapter.ListNativePosts(t.Context(), "token", NativePostRequest{AccountID: "profile"})
+		var failure *NativePostError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, status, failure.Status)
+		if status == NativePostRateLimited {
+			require.Equal(t, 3*time.Hour, failure.RetryAfter)
+		}
+	}
+	require.Equal(t, 2, calls)
+}
+
 func TestYouTubeNativeImportsUseVideoPublicationTimeAndChannel(t *testing.T) {
 	original := httpClient
 	t.Cleanup(func() { httpClient = original })
@@ -98,9 +126,18 @@ func TestYouTubeNativeImportsUseVideoPublicationTimeAndChannel(t *testing.T) {
 			body = `{"items":[{"id":"channel","contentDetails":{"relatedPlaylists":{"uploads":"uploads"}}}]}`
 		case strings.HasSuffix(r.URL.Path, "/playlistItems"):
 			require.Equal(t, "uploads", r.URL.Query().Get("playlistId"))
-			body = `{"nextPageToken":"next","items":[{"contentDetails":{"videoId":"new"},"snippet":{"publishedAt":"2026-09-01T12:00:00Z"}},{"contentDetails":{"videoId":"private"}},{"contentDetails":{"videoId":"foreign"}}]}`
+			body = `{"nextPageToken":"next","items":[{"contentDetails":{"videoId":"new"},"snippet":{"publishedAt":"2026-09-01T12:00:00Z"}},{"contentDetails":{"videoId":"private"}},{"contentDetails":{"videoId":"foreign"}},{"contentDetails":{"videoId":"older"}},{"contentDetails":{"videoId":"missing-time"}}]}`
 		case strings.HasSuffix(r.URL.Path, "/videos"):
-			body = `{"items":[{"id":"new","snippet":{"channelId":"channel","title":"Launch","description":"hello","publishedAt":"2026-10-03T12:00:00Z"},"status":{"privacyStatus":"public","uploadStatus":"processed"}},{"id":"private","snippet":{"channelId":"channel","publishedAt":"2026-10-03T12:00:00Z"},"status":{"privacyStatus":"private"}},{"id":"foreign","snippet":{"channelId":"other","publishedAt":"2026-10-03T12:00:00Z"},"status":{"privacyStatus":"public"}}]}`
+			require.Equal(t, "new,private,foreign,older,missing-time", r.URL.Query().Get("id"))
+			require.Equal(t, "snippet,status", r.URL.Query().Get("part"))
+			body = `{"items":[
+				{"id":"new","snippet":{"channelId":"channel","title":"Launch","description":"hello","publishedAt":"2026-10-03T12:00:00Z"},"status":{"privacyStatus":"public","uploadStatus":"processed"}},
+				{"id":"private","snippet":{"channelId":"channel","publishedAt":"2026-09-03T12:00:00Z"},"status":{"privacyStatus":"private","uploadStatus":"processed"}},
+				{"id":"foreign","snippet":{"channelId":"other","publishedAt":"2026-09-03T12:00:00Z"},"status":{"privacyStatus":"public","uploadStatus":"processed"}},
+				{"id":"older","snippet":{"channelId":"channel","title":"Updated","description":"Fresh metadata","publishedAt":"2020-10-03T12:00:00Z"},"status":{"privacyStatus":"public","uploadStatus":"processed"}},
+				{"id":"unexpected","snippet":{"channelId":"channel","publishedAt":"2026-09-03T12:00:00Z"},"status":{"privacyStatus":"public","uploadStatus":"processed"}},
+				{"id":"missing-time","snippet":{"channelId":"channel"},"status":{"privacyStatus":"public","uploadStatus":"processed"}}
+			]}`
 		default:
 			t.Fatalf("unexpected read %s", r.URL)
 		}
@@ -119,6 +156,10 @@ func TestYouTubeNativeImportsUseVideoPublicationTimeAndChannel(t *testing.T) {
 	require.Equal(t, "hello", page.Items[0].Text)
 	require.Equal(t, "https://www.youtube.com/watch?v=new", page.Items[0].ExternalURL)
 	require.Len(t, reads, 3)
+	require.Len(t, page.Revalidated, 1)
+	require.Equal(t, "older", page.Revalidated[0].ProviderPostID)
+	require.Equal(t, "Updated", page.Revalidated[0].Title)
+	require.Equal(t, "Fresh metadata", page.Revalidated[0].Text)
 	input.Cursor = page.NextCursor
 	require.Equal(t, 2, estimator.NativePostReadCost(input))
 }

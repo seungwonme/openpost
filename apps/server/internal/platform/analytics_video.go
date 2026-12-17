@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -75,39 +74,15 @@ func (t *TikTokAdapter) FetchContentAnalytics(ctx context.Context, accessToken s
 	}
 	total := AnalyticsValues{}
 	found := 0
-	for start := 0; start < len(ids); start += 20 {
-		end := min(start+20, len(ids))
-		body, err := DoJSON(ctx, http.MethodPost, tiktokVideoQueryURL, map[string]any{
-			"filters": map[string]any{"video_ids": ids[start:end]},
-		}, map[string]string{
-			headerAuthorization: bearerPrefix + accessToken,
-		})
+	for start := 0; start < len(ids); start += tiktokVideoQueryLimit {
+		end := min(start+tiktokVideoQueryLimit, len(ids))
+		videos, err := queryTikTokVideoStats(ctx, accessToken, ids[start:end])
 		if err != nil {
-			return nil, fmt.Errorf("tiktok content analytics: %w", err)
+			return nil, err
 		}
-		var response struct {
-			Data struct {
-				Videos []struct {
-					LikeCount    *int64 `json:"like_count"`
-					CommentCount *int64 `json:"comment_count"`
-					ShareCount   *int64 `json:"share_count"`
-					ViewCount    *int64 `json:"view_count"`
-				} `json:"videos"`
-			} `json:"data"`
-			Error tiktokAPIError `json:"error"`
-		}
-		if err := json.Unmarshal(body, &response); err != nil {
-			return nil, fmt.Errorf("decoding tiktok content analytics: %w", err)
-		}
-		if response.Error.Code != "" && response.Error.Code != "ok" {
-			return nil, tiktokAnalyticsError(response.Error.Code)
-		}
-		found += len(response.Data.Videos)
-		for _, video := range response.Data.Videos {
-			addOptionalMetric(total, MetricLikes, video.LikeCount)
-			addOptionalMetric(total, MetricComments, video.CommentCount)
-			addOptionalMetric(total, MetricShares, video.ShareCount)
-			addOptionalMetric(total, MetricViews, video.ViewCount)
+		found += len(videos)
+		for _, video := range videos {
+			video.addTo(total)
 		}
 	}
 	if found == 0 {
@@ -252,41 +227,15 @@ func (y *YouTubeAdapter) FetchContentAnalytics(ctx context.Context, accessToken 
 	}
 	total := AnalyticsValues{}
 	found := 0
-	for start := 0; start < len(ids); start += 50 {
-		end := min(start+50, len(ids))
-		query := url.Values{
-			"part":   {"snippet,statistics"},
-			"id":     {strings.Join(ids[start:end], ",")},
-			"fields": {"items(id,snippet(channelId),statistics(viewCount,likeCount,commentCount))"},
-		}
-		body, err := getYouTubeAnalytics(ctx, accessToken, youtubeAPIBaseURL+"/videos?"+query.Encode())
+	for start := 0; start < len(ids); start += youtubeVideoQueryLimit {
+		end := min(start+youtubeVideoQueryLimit, len(ids))
+		videos, err := queryYouTubeVideoStats(ctx, accessToken, input.AccountID, ids[start:end])
 		if err != nil {
-			return nil, fmt.Errorf("youtube content analytics: %w", err)
+			return nil, err
 		}
-		var response struct {
-			Items []struct {
-				ID      string `json:"id"`
-				Snippet struct {
-					ChannelID string `json:"channelId"`
-				} `json:"snippet"`
-				Statistics struct {
-					ViewCount    string `json:"viewCount"`
-					LikeCount    string `json:"likeCount"`
-					CommentCount string `json:"commentCount"`
-				} `json:"statistics"`
-			} `json:"items"`
-		}
-		if err := json.Unmarshal(body, &response); err != nil {
-			return nil, fmt.Errorf("decoding youtube content analytics: %w", err)
-		}
-		found += len(response.Items)
-		for _, video := range response.Items {
-			if video.Snippet.ChannelID != input.AccountID || !slices.Contains(ids[start:end], video.ID) {
-				return nil, NewAnalyticsError(AnalyticsStatusPermissionRequired, "channel_mismatch")
-			}
-			addStringMetric(total, MetricViews, video.Statistics.ViewCount)
-			addStringMetric(total, MetricLikes, video.Statistics.LikeCount)
-			addStringMetric(total, MetricComments, video.Statistics.CommentCount)
+		found += len(videos)
+		for _, values := range videos {
+			AddAnalyticsValues(total, values)
 		}
 	}
 	if found == 0 {
@@ -301,6 +250,9 @@ func (y *YouTubeAdapter) FetchAccountAnalyticsMeasurements(ctx context.Context, 
 		return nil, err
 	}
 	measurements := youtubeLifetimeMeasurements(lifetime, AnalyticsMetricSubjectAccount)
+	if input.ProfileOnly {
+		return measurements, nil
+	}
 	report, err := y.fetchYouTubeAnalyticsReport(ctx, accessToken, input.AccountID, input.ReportingPeriodStart, input.ReportingPeriodEnd, nil, input.GrantedScopes)
 	if err != nil {
 		return nil, err

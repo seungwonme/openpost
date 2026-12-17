@@ -11,6 +11,13 @@ import (
 // A provider may return a retry deadline on any read for this account.
 // Check it both when enqueuing work and when consuming an older job.
 func (s *Service) accountRateLimited(ctx context.Context, account models.SocialAccount, at time.Time) (bool, error) {
+	if s.adaptiveProvider(account.Platform) {
+		blocked, err := s.db.NewSelect().Model((*models.PostImportState)(nil)).
+			Where("workspace_id = ? AND social_account_id = ? AND platform = ? AND status = ? AND next_eligible_at > ?", account.WorkspaceID, account.ID, account.Platform, platform.NativePostRateLimited, at).Exists(ctx)
+		if err != nil || blocked {
+			return blocked, err
+		}
+	}
 	return s.db.NewSelect().Model((*models.AnalyticsSyncState)(nil)).
 		Where("social_account_id = ? AND workspace_id = ? AND status = ? AND next_sync_at > ?", account.ID, account.WorkspaceID, platform.AnalyticsStatusRateLimited, at).Exists(ctx)
 }
