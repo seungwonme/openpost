@@ -305,3 +305,93 @@ func TestThreadsRepostExcludedBeforeTotalsAndReportPaging(t *testing.T) {
 		require.NotContains(t, read.ExternalIDs, "remote-c")
 	}
 }
+
+func seedPreviousImportReceipt(t *testing.T, s *Service, previous models.SocialAccount) models.Rendition {
+	t.Helper()
+	previous.ID, previous.Slug = "before-reconnect", "earlier"
+	_, err := s.db.NewInsert().Model(&previous).Value("is_active", "?", false).Exec(t.Context())
+	require.NoError(t, err)
+	pub := seedAnalyticsPublication(t, s.db, previous.WorkspaceID, "published-before-reconnect", s.now())
+	r := models.Rendition{
+		ID: "old-rendition", PublicationID: pub.ID, SocialAccountID: previous.ID, Platform: previous.Platform,
+		TargetKey: previous.Platform, Status: models.RenditionStatusPublished, ExternalID: "remote-a",
+	}
+	_, err = s.db.NewInsert().Model(&r).Exec(t.Context())
+	require.NoError(t, err)
+	return r
+}
+
+func TestImportedOverviewReconnectedChannelExcludesAllReceiptTypes(t *testing.T) {
+	ctx := t.Context()
+	s, imports, adapter, account, req := reportFixture(t, "threads")
+	previous := account
+	previous.AccountUsername = "former-name"
+	r := seedPreviousImportReceipt(t, s, previous)
+	_, err := s.db.NewInsert().Model(&models.RenditionSegment{
+		ID: "old-segment", RenditionID: r.ID, PublicationSegmentID: "segment", ExternalID: "remote-b", Status: models.RenditionStatusPublished,
+	}).Exec(ctx)
+	require.NoError(t, err)
+	_, err = s.db.NewInsert().Model(&models.ProviderWriteAttempt{
+		ID: "attempt", OperationID: "send", AttemptNumber: 1, WorkspaceID: account.WorkspaceID, SocialAccountID: r.SocialAccountID,
+		TargetKey: r.TargetKey, Provider: r.Platform, Operation: "publish", PayloadFingerprint: "sha256:fixture", Status: "accepted", SubmissionState: "accepted", RetrySafety: "never",
+	}).Exec(ctx)
+	require.NoError(t, err)
+	_, err = s.db.NewInsert().Model(&models.ProviderDelivery{
+		ID: "old-delivery", WorkspaceID: account.WorkspaceID, PublicationID: r.PublicationID, RenditionID: r.ID,
+		SocialAccountID: r.SocialAccountID, TargetKey: r.TargetKey, Provider: r.Platform, State: "live",
+		CurrentAttemptID: "attempt", CurrentAttemptNumber: 1, CurrentAttemptCreatedAt: s.now(), ExternalID: "remote-c",
+	}).Exec(ctx)
+	require.NoError(t, err)
+	importedOverviewMeasurement(t, s, account, "a", `{"views":20}`)
+	overview, err := s.Overview(ctx, req.WorkspaceID, 30)
+	require.NoError(t, err)
+	require.Equal(t, 1, overview.Summary.Published)
+	require.Nil(t, overview.Imported, "all three provider ids belong to the prior connection")
+	_, limit, err := s.importedRefreshPage(ctx, account, s.now())
+	require.NoError(t, err)
+	require.Zero(t, limit)
+	report, err := s.ImportedReport(ctx, imports, req)
+	require.NoError(t, err)
+	require.Empty(t, report.Posts)
+	require.Empty(t, adapter.received)
+}
+
+func TestImportedOverviewReconnectedChannelRequiresSameDestination(t *testing.T) {
+	for name, change := range map[string]func(*models.SocialAccount){
+		"same username different owner": func(a *models.SocialAccount) { a.AccountID = "other-owner" },
+		"missing provider id":           func(a *models.SocialAccount) { a.AccountID = "" },
+		"other platform":                func(a *models.SocialAccount) { a.Platform = "threads" },
+		"other instance":                func(a *models.SocialAccount) { a.InstanceURL = "https://different.example" },
+		"other login mode":              func(a *models.SocialAccount) { a.CapabilityState = `{"connection_type":"instagram_login"}` },
+		"other workspace":               func(a *models.SocialAccount) { a.WorkspaceID = "another" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _, _, account, req := reportFixture(t, "instagram")
+			previous := account
+			change(&previous)
+			seedPreviousImportReceipt(t, s, previous)
+			overview, err := s.Overview(t.Context(), req.WorkspaceID, 30)
+			require.NoError(t, err)
+			require.NotNil(t, overview.Imported)
+			require.Equal(t, 3, overview.Imported.Total)
+			posts, err := s.reportPage(t.Context(), req, account, s.now())
+			require.NoError(t, err)
+			require.Len(t, posts, 3)
+		})
+	}
+}
+
+func TestImportedOverviewReconnectedYouTubeRecognizesRetiredDestination(t *testing.T) {
+	s, _, _, account, req := reportFixture(t, "youtube")
+	previous := account
+	previous.AccountID = dataretention.RetiredYouTubeIdentity(account.WorkspaceID, account.AccountID)
+	seedPreviousImportReceipt(t, s, previous)
+	overview, err := s.Overview(t.Context(), req.WorkspaceID, 30)
+	require.NoError(t, err)
+	require.NotNil(t, overview.Imported)
+	require.Equal(t, 2, overview.Imported.Total)
+	posts, err := s.reportPage(t.Context(), req, account, s.now())
+	require.NoError(t, err)
+	require.Len(t, posts, 2)
+	require.Equal(t, []string{"c", "b"}, []string{posts[0].ID, posts[1].ID})
+}

@@ -12,6 +12,7 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 	import type { AnalyticsRangeDays } from '@openpost/query-catalog';
 	import { page } from '$app/state';
 	import { untrack } from 'svelte';
+	import { analyticsPostSummary, type AnalyticsPostScope } from '$lib/analytics-post-scope';
 	import AnalyticsNumber from '$lib/components/analytics-number.svelte';
 	import AnalyticsExportDialog from '$lib/components/analytics-export-dialog.svelte';
 	import { ProtectedIcon, ThemeIcon } from '$lib/themes/icons';
@@ -94,7 +95,13 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 	let selectedAccountIDs = $state<string[]>([]);
 	let selectedSetID = $state('');
 	let selectedAccountWorkspaceID = $state('');
-	let chartMetric = $state<ChartMetric>('visibility');
+	let preferredChart = $state<ChartMetric>('visibility');
+	let postScope = $state<AnalyticsPostScope>('all');
+	const sources = $derived([
+		{ key: 'all', label: m.analytics_scope_all() },
+		{ key: 'managed', label: m.analytics_scope_managed() },
+		{ key: 'imported', label: m.analytics_scope_imported() }
+	] as const);
 	let sortMode = $state<AnalyticsSortMode>('visibility');
 	let expandedContentID = $state('');
 	let refreshing = $state(false);
@@ -232,6 +239,15 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 			? accounts.find((account) => account.id === queryAccountIDs[0])
 			: undefined
 	);
+	// Daily changes can exist even when no new publication falls in the window.
+	const chartMetrics = $derived(
+		(['visibility', 'engagement', 'followers'] as const).filter(
+			(key) => postScope !== 'imported' && (overview?.trends?.[key]?.length ?? 0) > 0
+		)
+	);
+	const chartMetric = $derived(
+		chartMetrics.includes(preferredChart) ? preferredChart : chartMetrics[0]
+	);
 	const chartPoints = $derived(overview?.trends?.[chartMetric] ?? []);
 	const chartTitle = $derived(
 		chartMetric === 'followers'
@@ -249,7 +265,18 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 					(account.missing_content_scopes?.length ?? 0) > 0)
 		)
 	);
-	const displayedSummary = $derived(overview?.summary ?? null);
+	const displayedSummary = $derived(analyticsPostSummary(overview, postScope));
+	const hasTrends = $derived(chartMetrics.length > 0);
+	const postAccountCount = $derived(
+		queryAccountIDs.length ||
+			new Set([
+				...scopedAccounts.map((account) => account.id),
+				...(overview?.performance ?? []).map((item) => item.account_id)
+			]).size
+	);
+	const followerComparisons = $derived(
+		scopedAccounts.filter((a) => a.follower_delta != null).length
+	);
 	const destinationCount = $derived(overview?.content_total ?? 0);
 	const hasMeasurements = $derived(
 		(overview?.imported?.measured ?? 0) > 0 ||
@@ -276,56 +303,48 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 			Number(Boolean(selectedAccount?.stale)) +
 			Number(!hasMeasurements)
 	);
-	const summaryMetrics = $derived.by(() => {
+	const featuredSummaryMetrics = $derived.by(() => {
 		const summary = displayedSummary;
 		if (!summary) return [];
 		return [
 			{
-				key: 'followers',
-				label: m.analytics_summary_followers(),
-				metric: summary.followers,
-				denominator: scopedAccounts.length,
-				unit: 'account' as const
+				key: 'visibility',
+				label: m.analytics_visibility(),
+				metric: summary.visibility,
+				coverage: m.analytics_scope_views({
+					measured: summary.visibility.measured,
+					total: summary.total
+				})
 			},
 			{
 				key: 'engagement',
 				label: m.analytics_summary_engagement(),
 				metric: summary.engagement,
-				denominator: destinationCount,
-				unit: 'destination' as const
+				coverage: m.analytics_scope_engagement({
+					measured: summary.engagement.measured,
+					total: summary.total
+				})
 			},
 			{
-				key: 'visibility',
-				label: m.analytics_visibility(),
-				metric: summary.visibility ?? { value: 0, measured: 0 },
-				denominator: destinationCount,
-				unit: 'destination' as const
-			},
-			{
-				key: 'reach',
-				label: m.analytics_reach(),
-				metric: summary.reach,
-				denominator: destinationCount,
-				unit: 'destination' as const
+				key: 'followers',
+				label: m.analytics_summary_followers(),
+				metric: summary.followers,
+				coverage: m.analytics_account_coverage({
+					measured: summary.followers.measured,
+					total: scopedAccounts.length
+				})
 			}
-		];
+		] as const;
 	});
-	const featuredSummaryMetrics = $derived(
-		['visibility', 'engagement', 'followers'].flatMap((key) =>
-			summaryMetrics.filter((item) => item.key === key)
-		)
-	);
-	const secondarySummaryMetrics = $derived(
-		summaryMetrics.filter((item) => item.key === 'reach' && item.metric.measured > 0)
-	);
 	const unavailableSummaryMetrics = $derived(
-		summaryMetrics.filter((item) => item.metric.measured === 0)
+		featuredSummaryMetrics.filter((item) => item.metric.measured === 0)
 	);
 	$effect(() => {
 		if (selectedAccountWorkspaceID !== currentWorkspaceID) {
 			refreshSequence++;
 			refreshing = false;
 			selectedAccountWorkspaceID = currentWorkspaceID;
+			postScope = 'all';
 			selectedAccountIDs = [];
 			selectedSetID = '';
 			expandedContentID = '';
@@ -831,6 +850,30 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 	metrics={exportMetrics}
 />
 
+{#snippet postSort()}
+	<Select.Root
+		type="single"
+		value={sortMode}
+		onValueChange={(value) => (sortMode = value as AnalyticsSortMode)}
+	>
+		<Select.Trigger class="h-11 w-full sm:h-9 sm:w-44" aria-label={m.analytics_sort_label()}>
+			{sortMode === 'visibility'
+				? m.analytics_visibility()
+				: sortMode === 'newest'
+					? m.analytics_sort_newest()
+					: sortMode === 'views'
+						? m.analytics_sort_views()
+						: m.analytics_sort_engagement()}
+		</Select.Trigger>
+		<Select.Content>
+			<Select.Item value="visibility">{m.analytics_visibility()}</Select.Item>
+			<Select.Item value="engagement">{m.analytics_sort_engagement()}</Select.Item>
+			<Select.Item value="views">{m.analytics_sort_views()}</Select.Item>
+			<Select.Item value="newest">{m.analytics_sort_newest()}</Select.Item>
+		</Select.Content>
+	</Select.Root>
+{/snippet}
+
 {#snippet actions()}
 	<div class="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
 		<SocialSetControl
@@ -851,17 +894,19 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 			onClearAll={() => selectAccounts([])}
 		/>
 		<AnalyticsDateRange days={rangeDays} from={rangeFrom} to={rangeTo} onchange={setDateRange} />
-		<Button
-			variant="outline"
-			size="icon-sm"
-			title={m.analytics_export()}
-			aria-label={m.analytics_export()}
-			disabled={!overview || filterAccounts.length === 0}
-			onclick={() => (exportOpen = true)}
-			data-testid="analytics-export"
-		>
-			<ThemeIcon role="download" class="size-4" />
-		</Button>
+		{#if postScope !== 'imported'}
+			<Button
+				variant="outline"
+				size="icon-sm"
+				title={m.analytics_export() + ' (' + m.analytics_managed_posts() + ')'}
+				aria-label={m.analytics_export() + ' (' + m.analytics_managed_posts() + ')'}
+				disabled={!overview || filterAccounts.length === 0}
+				onclick={() => (exportOpen = true)}
+				data-testid="analytics-export"
+			>
+				<ThemeIcon role="download" class="size-4" />
+			</Button>
+		{/if}
 		<Popover.Root bind:open={warningsOpen}>
 			<Popover.Trigger>
 				{#snippet child({ props })}
@@ -960,51 +1005,59 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 					<p>{m.analytics_visibility_definition()}</p>
 					<p class="mt-2">
 						{m.analytics_visibility_missing({
-							count: Math.max(0, destinationCount - (displayedSummary?.visibility?.measured ?? 0))
+							count: Math.max(
+								0,
+								(displayedSummary?.total ?? 0) - (displayedSummary?.visibility.measured ?? 0)
+							)
 						})}
 					</p>
-					<ul class="mt-2 space-y-1">
-						{#each overview?.visibility_breakdown ?? [] as source (`${source.platform}:${source.metric}:${source.basis}`)}
-							<li>
-								{getPlatformName(source.platform)} · {source.basis === 'post_displays'
-									? m.analytics_visibility_post_displays()
-									: source.basis === 'video_views'
-										? m.analytics_visibility_video_views()
-										: m.analytics_visibility_content_views()}: {formatNumber(source.value)} · {m.analytics_destination_coverage(
-									{ measured: source.measured, total: destinationCount }
-								)}
-							</li>
-						{/each}
-						{#each overview?.performance?.filter((item) => item.visibility.measured < item.published) ?? [] as account (account.account_id)}
-							<li>
-								{formatSocialAccountLabel(account.username, account.platform)}: {m.analytics_destination_coverage(
-									{ measured: account.visibility.measured, total: account.published }
-								)} · {account.status === 'unsupported'
-									? m.analytics_unsupported()
-									: account.status === 'permission_required'
-										? m.analytics_permission_required()
-										: account.status === 'rate_limited'
-											? m.analytics_rate_limited()
-											: account.status === 'failed'
-												? m.analytics_collection_failed()
-												: m.analytics_evidence_unavailable()}
-							</li>
-						{/each}
-					</ul>
+					{#if postScope !== 'imported' && destinationCount}
+						<p class="mt-2 font-medium text-foreground">{m.analytics_scope_managed_detail()}</p>
+						<ul class="mt-2 space-y-1">
+							{#each overview?.visibility_breakdown ?? [] as source (`${source.platform}:${source.metric}:${source.basis}`)}
+								<li>
+									{getPlatformName(source.platform)} · {source.basis === 'post_displays'
+										? m.analytics_visibility_post_displays()
+										: source.basis === 'video_views'
+											? m.analytics_visibility_video_views()
+											: m.analytics_visibility_content_views()}: {formatNumber(source.value)} · {m.analytics_destination_coverage(
+										{ measured: source.measured, total: destinationCount }
+									)}
+								</li>
+							{/each}
+							{#each overview?.performance?.filter((item) => item.visibility.measured < item.published) ?? [] as account (account.account_id)}
+								<li>
+									{formatSocialAccountLabel(account.username, account.platform)}: {m.analytics_destination_coverage(
+										{ measured: account.visibility.measured, total: account.published }
+									)} · {account.status === 'unsupported'
+										? m.analytics_unsupported()
+										: account.status === 'permission_required'
+											? m.analytics_permission_required()
+											: account.status === 'rate_limited'
+												? m.analytics_rate_limited()
+												: account.status === 'failed'
+													? m.analytics_collection_failed()
+													: m.analytics_evidence_unavailable()}
+								</li>
+							{/each}
+						</ul>
+					{/if}
 					<p>{m.analytics_metric_definitions()}</p>
-					<p>
-						{chartMetric === 'followers'
-							? m.analytics_daily_followers_description()
-							: chartMetric === 'engagement'
-								? m.analytics_daily_engagement_description()
-								: m.analytics_outcome_period()}
-					</p>
-					<p>
-						{chartMetric === 'followers'
-							? m.analytics_follower_chart_legend()
-							: m.analytics_content_chart_legend()}
-					</p>
-					<p>{m.analytics_insights_description()}</p>
+					{#if hasTrends}
+						<p>
+							{chartMetric === 'followers'
+								? m.analytics_daily_followers_description()
+								: chartMetric === 'engagement'
+									? m.analytics_daily_engagement_description()
+									: m.analytics_outcome_period()}
+						</p>
+						<p>
+							{chartMetric === 'followers'
+								? m.analytics_follower_chart_legend()
+								: m.analytics_content_chart_legend()}
+						</p>
+						<p>{m.analytics_insights_description()}</p>
+					{/if}
 				</div>
 			</Popover.Content>
 		</Popover.Root>
@@ -1090,36 +1143,57 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 				</InlineNotice>
 			{/if}
 
-			<div class="space-y-1">
+			<div class="space-y-3">
 				<div class="flex flex-wrap items-center justify-between gap-2">
-					<SectionHeading level={2} size="section">{m.analytics_managed_posts()}</SectionHeading>
-					{#if overview?.imported?.total}
-						<Button variant="outline" size="sm" href="#imported-posts">
+					<div
+						class="grid w-full min-w-0 grid-cols-3 gap-1 rounded-lg bg-muted p-1 sm:flex sm:w-auto sm:max-w-full sm:flex-wrap"
+						role="group"
+						aria-label={m.analytics_scope_label()}
+					>
+						{#each sources as source (source.key)}
+							<Button
+								variant={postScope === source.key ? 'outline' : 'ghost'}
+								size="sm"
+								multiline
+								class="min-h-11 min-w-0 px-1 py-1.5 text-xs [overflow-wrap:anywhere] sm:px-3 sm:text-sm md:min-h-8"
+								aria-pressed={postScope === source.key}
+								data-testid="analytics-scope-{source.key}"
+								onclick={() => (postScope = source.key)}
+							>
+								{source.label}
+							</Button>
+						{/each}
+					</div>
+					{#if postScope === 'imported'}
+						{@render postSort()}
+					{:else if postScope === 'all' && overview?.imported?.total}
+						<Button class="hidden sm:inline-flex" variant="ghost" size="sm" href="#imported-posts">
 							{m.account_imports_heading()}
 							{overview.imported.total.toLocaleString(getLocaleTag())}
 							<ThemeIcon role="chevron-down" class="size-3.5" />
 						</Button>
 					{/if}
 				</div>
-				<p class="text-sm text-foreground">
-					{m.analytics_period_lead({
-						range: rangeLabel,
-						accounts: scopedAccounts.length,
-						destinations: destinationCount
-					})}
-				</p>
 				{#if displayedSummary}
-					<p class="text-xs text-muted-foreground">
-						{m.analytics_destination_coverage({
-							measured: displayedSummary.engagement?.measured ?? 0,
-							total: destinationCount
-						})}
-						·
-						{m.analytics_account_coverage({
-							measured: displayedSummary.followers?.measured ?? 0,
-							total: scopedAccounts.length
-						})}
-					</p>
+					<div class="space-y-1" aria-live="polite">
+						<p class="text-sm text-foreground">
+							{#if postScope === 'all'}
+								{m.analytics_scope_counts({
+									range: rangeLabel,
+									accounts: postAccountCount,
+									managed: displayedSummary.managed,
+									imported: displayedSummary.imported
+								})}
+							{:else}
+								{m.analytics_period_lead({
+									range: rangeLabel,
+									accounts: postAccountCount,
+									destinations: displayedSummary.total
+								})}
+							{/if}
+						</p>
+						<p class="text-xs text-muted-foreground">{m.analytics_scope_lifetime()}</p>
+					</div>
 				{/if}
 			</div>
 
@@ -1127,19 +1201,12 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 				<div
 					class="grid grid-cols-2 gap-3 sm:grid-cols-4"
 					role="group"
-					aria-label={m.analytics_chart_metric_label()}
+					aria-label={hasTrends ? m.analytics_chart_metric_label() : m.analytics_title()}
 				>
 					{#each featuredSummaryMetrics as item (item.key)}
-						<button
-							type="button"
-							class="min-w-0 rounded-xl border border-border bg-card p-4 text-left text-card-foreground transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-							class:border-primary={chartMetric === item.key}
-							aria-pressed={chartMetric === item.key}
-							onclick={() => (chartMetric = item.key as ChartMetric)}
-							data-testid="analytics-tile-{item.key}"
-						>
-							<div class="flex items-start justify-between gap-3">
-								<div class="flex items-center gap-2 text-sm text-muted-foreground">
+						{#snippet tile()}
+							<div class="flex flex-wrap items-start justify-between gap-1">
+								<div class="flex items-center gap-1.5 text-sm text-muted-foreground">
 									{#if item.key === 'followers'}
 										<ThemeIcon role="users" class="size-4" />
 									{:else if item.key === 'engagement'}
@@ -1149,66 +1216,106 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 									{/if}
 									<span>{item.label}</span>
 								</div>
-								{#if item.metric.delta !== undefined}
+								{#if item.metric.delta != null}
 									<span
 										class={[
 											'text-xs font-medium tabular-nums',
 											item.metric.delta >= 0 ? 'text-success-foreground' : 'text-destructive'
 										]}
 									>
-										{item.metric.delta >= 0 ? '+' : ''}{formatNumber(item.metric.delta)}
+										{item.metric.delta >= 0 ? '+' : ''}{item.metric.delta.toLocaleString(
+											getLocaleTag()
+										)}
+										{#if item.key === 'followers' && followerComparisons < scopedAccounts.length}
+											<span
+												class="text-muted-foreground"
+												title={m.analytics_account_coverage({
+													measured: followerComparisons,
+													total: scopedAccounts.length
+												})}>({followerComparisons}/{scopedAccounts.length})</span
+											>
+										{/if}
 									</span>
 								{/if}
 							</div>
-							<p class="mt-5 text-3xl font-semibold tracking-[-0.03em] tabular-nums">
-								<AnalyticsNumber value={item.metric.measured > 0 ? item.metric.value : null} />
+							<p class="analytics-total mt-4 font-semibold tracking-[-0.03em] tabular-nums">
+								<AnalyticsNumber
+									exact
+									value={item.metric.measured > 0 ? item.metric.value : null}
+								/>
 							</p>
-						</button>
+							<p class="mt-1 text-xs text-muted-foreground">{item.coverage}</p>
+						{/snippet}
+						{@const tileClass =
+							'analytics-stat min-w-0 rounded-xl border border-border bg-card p-3 text-left text-card-foreground sm:p-4'}
+						{#if chartMetrics.includes(item.key)}
+							<button
+								type="button"
+								class="{tileClass} flex flex-col items-stretch transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+								class:border-primary={chartMetric === item.key}
+								aria-pressed={chartMetric === item.key}
+								onclick={() => (preferredChart = item.key)}
+								data-testid="analytics-tile-{item.key}"
+							>
+								{@render tile()}
+							</button>
+						{:else}
+							<div class={tileClass} data-testid="analytics-tile-{item.key}">{@render tile()}</div>
+						{/if}
 					{/each}
-					<div class="min-w-0 rounded-xl border border-border bg-card p-4 text-card-foreground">
-						<div class="flex items-center gap-2 text-sm text-muted-foreground">
+					<div
+						class="analytics-stat min-w-0 rounded-xl border border-border bg-card p-3 text-card-foreground sm:p-4"
+						data-testid="analytics-tile-posts"
+					>
+						<div class="flex items-center gap-1.5 text-sm text-muted-foreground">
 							<ThemeIcon role="send" class="size-4" />
-							<span>{m.analytics_distinct_posts()}</span>
+							<span>{m.analytics_scope_post_total()}</span>
 						</div>
-						<p class="mt-5 text-3xl font-semibold tracking-[-0.03em] tabular-nums">
-							<AnalyticsNumber value={overview?.publication_total ?? 0} />
+						<p class="analytics-total mt-4 font-semibold tracking-[-0.03em] tabular-nums">
+							<AnalyticsNumber exact value={displayedSummary?.total ?? null} />
 						</p>
+						<p class="mt-1 text-xs text-muted-foreground">{rangeLabel}</p>
 					</div>
 				</div>
-				{#if secondarySummaryMetrics.length}
-					<p class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-						{#each secondarySummaryMetrics as item (item.key)}
-							<span
-								>{item.label}
-								<strong class="font-medium text-foreground tabular-nums"
-									>{metricValue(item.metric)}</strong
-								></span
-							>
-						{/each}
+				<p class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+					<span>{m.analytics_scope_followers()}</span>
+					{#if postScope !== 'imported' && overview?.summary?.reach?.measured}
+						<span
+							>{m.analytics_scope_reach()}
+							<strong class="font-medium text-foreground tabular-nums"
+								>{metricValue(overview.summary.reach)}</strong
+							></span
+						>
+					{/if}
+				</p>
+			</section>
+
+			{#if hasTrends}
+				<section
+					class="min-w-0 rounded-xl border border-border bg-card text-card-foreground"
+					aria-label={chartTitle}
+				>
+					<p class="px-4 pt-3 text-xs text-muted-foreground">
+						{chartMetric === 'followers'
+							? m.analytics_daily_followers_description()
+							: m.analytics_scope_managed_trend()}
 					</p>
-				{/if}
-			</section>
-
-			<section
-				class="min-w-0 rounded-xl border border-border bg-card text-card-foreground"
-				aria-label={chartTitle}
-			>
-				<div class="p-2 pt-3 sm:p-4">
-					<AnalyticsPerformanceChart
-						points={chartPoints}
-						metric={chartMetric}
-						label={chartTitle}
-						emptyLabel={m.analytics_no_daily_changes()}
-						otherLabel={chartMetric === 'followers'
-							? m.analytics_other_accounts()
-							: m.analytics_other_posts()}
-						formatValue={formatNumber}
-						formatDate={formatShortDate}
-					/>
-				</div>
-			</section>
-
-			{#if overview}
+					<div class="p-2 pt-3 sm:p-4">
+						<AnalyticsPerformanceChart
+							points={chartPoints}
+							metric={chartMetric}
+							label={chartTitle}
+							emptyLabel={m.analytics_no_daily_changes()}
+							otherLabel={chartMetric === 'followers'
+								? m.analytics_other_accounts()
+								: m.analytics_other_posts()}
+							formatValue={formatNumber}
+							formatDate={formatShortDate}
+						/>
+					</div>
+				</section>
+			{/if}
+			{#if overview && postScope !== 'managed'}
 				{#key JSON.stringify( [currentWorkspaceID, rangeDays, rangeFrom, rangeTo, queryAccountIDs, sortMode] )}
 					<div id="imported-posts" class="scroll-mt-4">
 						<AnalyticsImportedPosts imported={overview.imported} />
@@ -1232,395 +1339,385 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 				/>
 			</section>
 
-			<AnalyticsAccountPerformance
-				items={overview?.performance ?? []}
-				onselect={(id) => selectAccounts([id])}
-				formatValue={formatNumber}
-			/>
-			<AnalyticsPostHighlights
-				{canEdit}
-				items={overview?.highlights ?? []}
-				busy={Boolean(repurposingReferenceKey)}
-				onrepurpose={repurposeContent}
-				formatValue={formatNumber}
-			/>
-			{#if analyticsInsights.length}
-				<section
-					class="rounded-xl border border-border"
-					aria-labelledby="analytics-insights-heading"
+			{#if postScope !== 'imported'}
+				<SectionHeading level={2} size="section"
+					>{m.analytics_scope_managed_detail()}</SectionHeading
 				>
-					<div class="border-b border-border px-4 py-3">
-						<SectionHeading level={2} size="section" id="analytics-insights-heading">
-							{m.analytics_insights_title()}
-						</SectionHeading>
-					</div>
-					<div class="analytics-insights-grid grid gap-px overflow-hidden rounded-b-xl bg-border">
-						{#each analyticsInsights as insight (insight.kind)}
-							{@const identity = insightIdentity(insight)}
-							<article
-								class="min-w-0 bg-card p-4"
-								data-testid={`analytics-insight-${insight.kind}`}
-							>
-								<p class="text-sm font-semibold">{insightTitle(insight)}</p>
-								{#if identity}
-									<SocialAccountIdentity
-										class="mt-2"
-										name={identity.name}
-										platform={identity.platform}
-										avatarUrl={identity.avatarUrl}
-										detail={insightBody(insight)}
-									/>
-								{:else if insightHasRanking(insight) && insight.content}
-									<p class="mt-2 text-xl font-semibold tabular-nums">
-										{formatNumber(insight.value)}
-									</p>
-									{#if insight.content.reference.publication_id}
-										<a
-											href={resolve('/publications/[id]', {
-												id: insight.content.reference.publication_id
-											})}
-											class="mt-1 line-clamp-2 text-sm leading-5 text-muted-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-											>{contentLabel(insight.content)}</a
-										>
-									{:else}<p class="mt-1 line-clamp-2 text-sm leading-5 text-muted-foreground">
-											{contentLabel(insight.content)}
-										</p>{/if}
-								{:else}
-									<p class="mt-2 line-clamp-3 text-sm leading-5 text-muted-foreground">
-										{insightBody(insight)}
-									</p>
-								{/if}
-								<Disclosure
-									summary={m.analytics_evidence_details()}
-									summaryClass="text-xs text-muted-foreground hover:text-foreground"
-									class="mt-2 border-t border-border pt-1"
+				<AnalyticsAccountPerformance
+					items={overview?.performance ?? []}
+					onselect={(id) => selectAccounts([id])}
+					formatValue={formatNumber}
+				/>
+				<AnalyticsPostHighlights
+					{canEdit}
+					items={overview?.highlights ?? []}
+					busy={Boolean(repurposingReferenceKey)}
+					onrepurpose={repurposeContent}
+					formatValue={formatNumber}
+				/>
+				{#if analyticsInsights.length}
+					<section
+						class="rounded-xl border border-border"
+						aria-labelledby="analytics-insights-heading"
+					>
+						<div class="border-b border-border px-4 py-3">
+							<SectionHeading level={2} size="section" id="analytics-insights-heading">
+								{m.analytics_insights_title()}
+							</SectionHeading>
+						</div>
+						<div class="analytics-insights-grid grid gap-px overflow-hidden rounded-b-xl bg-border">
+							{#each analyticsInsights as insight (insight.kind)}
+								{@const identity = insightIdentity(insight)}
+								<article
+									class="min-w-0 bg-card p-4"
+									data-testid={`analytics-insight-${insight.kind}`}
 								>
-									<p class="pb-2 text-xs leading-5 text-muted-foreground">{insightBody(insight)}</p>
-									<dl class="space-y-1 pb-2 text-xs leading-5 text-muted-foreground">
-										<div class="flex flex-wrap gap-x-1">
-											<dt>{m.analytics_evidence_availability()}:</dt>
-											<dd>{availabilityLabel(insight.status)}</dd>
-										</div>
-										<div class="flex flex-wrap gap-x-1">
-											<dt>{m.analytics_evidence_metric()}:</dt>
-											<dd>{insightMetricLabel(insight)}</dd>
-										</div>
-										<div class="flex flex-wrap gap-x-1">
-											<dt>{m.analytics_evidence_unit()}:</dt>
-											<dd>{m.analytics_evidence_count()}</dd>
-										</div>
-										<div class="flex flex-wrap gap-x-1">
-											<dt>{m.analytics_evidence_aggregation()}:</dt>
-											<dd>{aggregationLabel(insight.period.aggregation)}</dd>
-										</div>
-										<div class="flex flex-wrap gap-x-1">
-											<dt>{insightPeriodLabel(insight)}:</dt>
-											<dd>{insightPeriod(insight)}</dd>
-										</div>
-										<div class="flex flex-wrap gap-x-1">
-											<dt>{m.analytics_insight_sample_label()}:</dt>
-											<dd>{insightSample(insight)}</dd>
-										</div>
-										<div class="flex flex-wrap gap-x-1">
-											<dt>{m.analytics_evidence_collection()}:</dt>
-											<dd>
-												{insight.content?.collected_at
-													? formatDateTime(insight.content.collected_at)
-													: m.analytics_not_collected()}
-											</dd>
-										</div>
-										{#if insight.destination_count !== undefined}
-											<div class="flex flex-wrap gap-x-1">
-												<dt>{m.analytics_insight_destinations_label()}:</dt>
-												<dd>{insight.destination_count}</dd>
-											</div>
-										{/if}
-									</dl>
-									{#if insight.content}
-										<div
-											class="space-y-1 border-t border-border py-2 text-xs leading-5 text-muted-foreground"
-										>
-											<p class="flex items-center gap-2">
-												<PlatformIcon
-													platform={insight.content.platform}
-													class="size-3.5 shrink-0"
-												/>
-												<span>{getPlatformName(insight.content.platform)}</span>
-											</p>
-										</div>
-									{/if}
-									{#if insightCaveat(insight)}
-										<p class="border-t border-border py-2 text-xs leading-5 text-muted-foreground">
-											{insightCaveat(insight)}
+									<p class="text-sm font-semibold">{insightTitle(insight)}</p>
+									{#if identity}
+										<SocialAccountIdentity
+											class="mt-2"
+											name={identity.name}
+											platform={identity.platform}
+											avatarUrl={identity.avatarUrl}
+											detail={insightBody(insight)}
+										/>
+									{:else if insightHasRanking(insight) && insight.content}
+										<p class="mt-2 text-xl font-semibold tabular-nums">
+											{formatNumber(insight.value)}
+										</p>
+										{#if insight.content.reference.publication_id}
+											<a
+												href={resolve('/publications/[id]', {
+													id: insight.content.reference.publication_id
+												})}
+												class="mt-1 line-clamp-2 text-sm leading-5 text-muted-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+												>{contentLabel(insight.content)}</a
+											>
+										{:else}<p class="mt-1 line-clamp-2 text-sm leading-5 text-muted-foreground">
+												{contentLabel(insight.content)}
+											</p>{/if}
+									{:else}
+										<p class="mt-2 line-clamp-3 text-sm leading-5 text-muted-foreground">
+											{insightBody(insight)}
 										</p>
 									{/if}
-								</Disclosure>
-							</article>
-						{/each}
-					</div>
-				</section>
-			{/if}
-
-			<section aria-labelledby="analytics-content-heading">
-				<div class="mb-3 flex flex-wrap items-center justify-between gap-3">
-					<div class="min-w-0">
-						<SectionHeading level={2} size="section" id="analytics-content-heading">
-							{m.analytics_content_title()}
-						</SectionHeading>
-					</div>
-					<div class="flex min-w-0 shrink-0 flex-col gap-2 sm:flex-row sm:items-center">
-						<Select.Root
-							type="single"
-							value={sortMode}
-							onValueChange={(value) => (sortMode = value as AnalyticsSortMode)}
-						>
-							<Select.Trigger
-								class="h-11 w-full sm:h-9 sm:w-44"
-								aria-label={m.analytics_sort_label()}
-							>
-								{sortMode === 'visibility'
-									? m.analytics_visibility()
-									: sortMode === 'newest'
-										? m.analytics_sort_newest()
-										: sortMode === 'views'
-											? m.analytics_sort_views()
-											: m.analytics_sort_engagement()}
-							</Select.Trigger>
-							<Select.Content>
-								<Select.Item value="visibility">{m.analytics_visibility()}</Select.Item>
-								<Select.Item value="engagement">{m.analytics_sort_engagement()}</Select.Item>
-								<Select.Item value="views">{m.analytics_sort_views()}</Select.Item>
-								<Select.Item value="newest">{m.analytics_sort_newest()}</Select.Item>
-							</Select.Content>
-						</Select.Root>
-					</div>
-				</div>
-				{#if contentItems.length === 0}
-					<p class="border-y border-dashed border-border py-8 text-sm text-muted-foreground">
-						{m.analytics_content_empty()}
-					</p>
-				{:else}
-					<div class="overflow-hidden rounded-xl border border-border">
-						<div
-							data-testid="analytics-content-table-header"
-							class="analytics-content-grid analytics-content-table-header hidden gap-4 border-b border-border bg-muted/30 px-4 py-2.5 text-xs font-medium text-muted-foreground"
-							aria-hidden="true"
-						>
-							<span class="analytics-post">{m.analytics_table_post()}</span>
-							<span class="analytics-destination">{m.analytics_table_platforms()}</span>
-							<span class="analytics-engagement text-end">{m.analytics_summary_engagement()}</span>
-							<span class="analytics-views text-end">{m.analytics_visibility()}</span>
-							<span class="analytics-published hidden">{m.analytics_table_published()}</span>
-							<span class="analytics-actions sr-only">{m.analytics_table_actions()}</span>
-						</div>
-						<div class="divide-y divide-border">
-							{#each contentItems as item (contentIdentity(item))}
-								{@const id = contentIdentity(item)}
-								{@const expanded = expandedContentID === id}
-								{@const itemEvidence = metricEvidence(item)}
-								<article data-testid="analytics-content-row">
-									<div class="analytics-content-grid grid min-w-0 gap-x-3 gap-y-2 px-3 py-3">
-										<div class="analytics-post min-w-0 text-sm">
-											{#if item.reference.publication_id}
-												<a
-													href={resolve('/publications/[id]', {
-														id: item.reference.publication_id
-													})}
-													class="line-clamp-2 font-medium hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-													>{contentLabel(item)}</a
-												>
-											{:else}
-												<p class="line-clamp-2 font-medium">{contentLabel(item)}</p>
-											{/if}
-											<p class="analytics-mobile-date mt-1 text-xs text-muted-foreground">
-												{formatDate(item.published_at)}
-											</p>
-										</div>
-										<div
-											class="analytics-destination flex min-w-0 items-center gap-2 text-sm"
-											data-testid="analytics-row-destinations"
-										>
-											<span
-												class={item.platform === 'youtube'
-													? 'flex shrink-0 items-center justify-center'
-													: 'flex size-7 shrink-0 items-center justify-center rounded-full border border-border bg-background'}
-											>
-												{#if item.platform === 'youtube'}
-													<span class="text-xs">YouTube</span>
-												{:else}
-													<PlatformIcon platform={item.platform} class="size-3.5" />
-												{/if}
-											</span>
-											{#if item.platform !== 'youtube' || renditionName(item) !== 'YouTube'}
-												<span class="min-w-0">
-													<span class="block truncate text-xs">{renditionName(item)}</span>
-												</span>
-											{/if}
-										</div>
-										<div
-											class="analytics-metric analytics-engagement flex items-baseline justify-between gap-2 text-sm"
-										>
-											<span class="analytics-row-label text-xs text-muted-foreground"
-												>{m.analytics_summary_engagement()}</span
-											>
-											<span class="font-medium tabular-nums"
-												>{hasEngagementMeasurement(item)
-													? formatNumber(item.engagement)
-													: '-'}</span
-											>
-										</div>
-										<div
-											class="analytics-metric analytics-views flex items-baseline justify-between gap-2 text-sm"
-										>
-											<span class="analytics-row-label text-xs text-muted-foreground"
-												>{m.analytics_visibility()}</span
-											>
-											<span class="font-medium tabular-nums"
-												>{item.visibility ? formatNumber(item.visibility.value) : '-'}</span
-											>
-										</div>
-										<div class="analytics-published hidden text-sm text-muted-foreground">
-											<span class="analytics-row-label">{m.analytics_table_published()}: </span>
-											{formatDate(item.published_at)}
-										</div>
-										<div class="analytics-actions flex w-full items-center justify-end gap-1">
-											{#if canEdit}
-												<Button
-													variant="ghost"
-													size="sm"
-													disabled={Boolean(repurposingReferenceKey)}
-													onclick={() => repurposeContent(item)}
-													data-testid={`analytics-repurpose-${id}`}
-												>
-													{repurposingReferenceKey === id
-														? m.analytics_repurposing()
-														: m.analytics_repurpose()}
-												</Button>
-											{/if}
-											<Button
-												variant="ghost"
-												size="icon-sm"
-												aria-label={expanded
-													? m.analytics_hide_details()
-													: m.analytics_show_details()}
-												title={expanded ? m.analytics_hide_details() : m.analytics_show_details()}
-												aria-expanded={expanded}
-												aria-controls={`analytics-content-${id.replace(':', '-')}`}
-												onclick={() => (expandedContentID = expanded ? '' : id)}
-												data-testid={`analytics-details-${id}`}
-											>
-												<ThemeIcon
-													role="chevron-down"
-													class={`size-4 transition-transform motion-reduce:transition-none ${expanded ? 'rotate-180' : ''}`}
-												/>
-											</Button>
-										</div>
-									</div>
-									{#if expanded}
-										<div
-											id={`analytics-content-${id.replace(':', '-')}`}
-											class="border-t border-border bg-muted/20 px-4 py-3"
-										>
-											{#if itemEvidence.length}
-												<div class="divide-y divide-border border-y border-border">
-													{#each itemEvidence as metric (metric.key)}
-														<div class="py-3 text-xs leading-5">
-															<div class="flex flex-wrap items-baseline justify-between gap-x-3">
-																<p class="font-medium">{metric.label}</p>
-																<p class="font-semibold tabular-nums">{metric.value}</p>
-															</div>
-															<dl class="mt-1 grid gap-x-4 text-muted-foreground sm:grid-cols-2">
-																<div class="flex flex-wrap gap-x-1">
-																	<dt>{m.analytics_evidence_availability()}:</dt>
-																	<dd>{availabilityLabel(metric.availability)}</dd>
-																</div>
-																<div class="flex flex-wrap gap-x-1">
-																	<dt>{m.analytics_evidence_unit()}:</dt>
-																	<dd>{metricUnit(metric.metadata)}</dd>
-																</div>
-																<div class="flex flex-wrap gap-x-1">
-																	<dt>{m.analytics_evidence_aggregation()}:</dt>
-																	<dd>{aggregationLabel(metric.metadata?.aggregation)}</dd>
-																</div>
-																<div class="flex flex-wrap gap-x-1">
-																	<dt>{m.analytics_evidence_period()}:</dt>
-																	<dd>{metricPeriod(metric.metadata)}</dd>
-																</div>
-																<div class="flex flex-wrap gap-x-1 sm:col-span-2">
-																	<dt>{m.analytics_evidence_collection()}:</dt>
-																	<dd>
-																		{metric.collectedAt
-																			? formatDateTime(metric.collectedAt)
-																			: m.analytics_not_collected()}
-																	</dd>
-																</div>
-															</dl>
-															{#if metricCaveat(metric.metadata?.aggregation)}
-																<p class="mt-1 text-muted-foreground">
-																	{metricCaveat(metric.metadata?.aggregation)}
-																</p>
-															{/if}
-														</div>
-													{/each}
-												</div>
-											{:else}
-												<p class="border-y border-border py-3 text-xs text-muted-foreground">
-													{m.analytics_evidence_availability()}: {availabilityLabel(
-														item.metric_availability
-													)}
-												</p>
-											{/if}
-											<div
-												class="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-border pt-3 text-xs text-muted-foreground"
-											>
-												<span
-													>{m.analytics_collected_at({
-														date: item.collected_at
-															? formatDateTime(item.collected_at)
-															: m.analytics_not_collected()
-													})}</span
-												>
-												{#if contentStatus(item)}<span>{contentStatus(item)}</span>{/if}
-												{#if item.external_url}
-													<Button
-														href={item.external_url}
-														target="_blank"
-														rel="noreferrer"
-														variant="ghost"
-														size="sm"
-													>
-														{m.analytics_open_native()}<ThemeIcon
-															role="external-link"
-															class="size-3.5"
-														/>
-													</Button>
-												{/if}
+									<Disclosure
+										summary={m.analytics_evidence_details()}
+										summaryClass="text-xs text-muted-foreground hover:text-foreground"
+										class="mt-2 border-t border-border pt-1"
+									>
+										<p class="pb-2 text-xs leading-5 text-muted-foreground">
+											{insightBody(insight)}
+										</p>
+										<dl class="space-y-1 pb-2 text-xs leading-5 text-muted-foreground">
+											<div class="flex flex-wrap gap-x-1">
+												<dt>{m.analytics_evidence_availability()}:</dt>
+												<dd>{availabilityLabel(insight.status)}</dd>
 											</div>
-										</div>
-									{/if}
+											<div class="flex flex-wrap gap-x-1">
+												<dt>{m.analytics_evidence_metric()}:</dt>
+												<dd>{insightMetricLabel(insight)}</dd>
+											</div>
+											<div class="flex flex-wrap gap-x-1">
+												<dt>{m.analytics_evidence_unit()}:</dt>
+												<dd>{m.analytics_evidence_count()}</dd>
+											</div>
+											<div class="flex flex-wrap gap-x-1">
+												<dt>{m.analytics_evidence_aggregation()}:</dt>
+												<dd>{aggregationLabel(insight.period.aggregation)}</dd>
+											</div>
+											<div class="flex flex-wrap gap-x-1">
+												<dt>{insightPeriodLabel(insight)}:</dt>
+												<dd>{insightPeriod(insight)}</dd>
+											</div>
+											<div class="flex flex-wrap gap-x-1">
+												<dt>{m.analytics_insight_sample_label()}:</dt>
+												<dd>{insightSample(insight)}</dd>
+											</div>
+											<div class="flex flex-wrap gap-x-1">
+												<dt>{m.analytics_evidence_collection()}:</dt>
+												<dd>
+													{insight.content?.collected_at
+														? formatDateTime(insight.content.collected_at)
+														: m.analytics_not_collected()}
+												</dd>
+											</div>
+											{#if insight.destination_count !== undefined}
+												<div class="flex flex-wrap gap-x-1">
+													<dt>{m.analytics_insight_destinations_label()}:</dt>
+													<dd>{insight.destination_count}</dd>
+												</div>
+											{/if}
+										</dl>
+										{#if insight.content}
+											<div
+												class="space-y-1 border-t border-border py-2 text-xs leading-5 text-muted-foreground"
+											>
+												<p class="flex items-center gap-2">
+													<PlatformIcon
+														platform={insight.content.platform}
+														class="size-3.5 shrink-0"
+													/>
+													<span>{getPlatformName(insight.content.platform)}</span>
+												</p>
+											</div>
+										{/if}
+										{#if insightCaveat(insight)}
+											<p
+												class="border-t border-border py-2 text-xs leading-5 text-muted-foreground"
+											>
+												{insightCaveat(insight)}
+											</p>
+										{/if}
+									</Disclosure>
 								</article>
 							{/each}
 						</div>
-					</div>
-					<div class="mt-4 flex flex-wrap items-center justify-between gap-3">
-						<div class="text-xs leading-5 text-muted-foreground">
-							<p>
-								{m.analytics_results_range_stored({
-									shown: contentItems.length,
-									total: overview?.content_total ?? contentItems.length
-								})}
-							</p>
-						</div>
-						{#if overview?.content_next_cursor}
-							<Button variant="outline" onclick={loadMoreContent} disabled={loadingMore || syncing}>
-								{loadingMore ? m.analytics_loading_more() : m.analytics_load_more()}
-							</Button>
-						{/if}
-					</div>
+					</section>
 				{/if}
-			</section>
 
-			{#if overview?.last_synced_at}
+				<section aria-labelledby="analytics-content-heading">
+					<div class="mb-3 flex flex-wrap items-center justify-between gap-3">
+						<div class="min-w-0">
+							<SectionHeading level={2} size="section" id="analytics-content-heading">
+								{m.analytics_content_title()}
+							</SectionHeading>
+						</div>
+						<div class="flex min-w-0 shrink-0 flex-col gap-2 sm:flex-row sm:items-center">
+							{@render postSort()}
+						</div>
+					</div>
+					{#if contentItems.length === 0}
+						<p class="border-y border-dashed border-border py-8 text-sm text-muted-foreground">
+							{m.analytics_content_empty()}
+						</p>
+					{:else}
+						<div class="overflow-hidden rounded-xl border border-border">
+							<div
+								data-testid="analytics-content-table-header"
+								class="analytics-content-grid analytics-content-table-header hidden gap-4 border-b border-border bg-muted/30 px-4 py-2.5 text-xs font-medium text-muted-foreground"
+								aria-hidden="true"
+							>
+								<span class="analytics-post">{m.analytics_table_post()}</span>
+								<span class="analytics-destination">{m.analytics_table_platforms()}</span>
+								<span class="analytics-engagement text-end">{m.analytics_summary_engagement()}</span
+								>
+								<span class="analytics-views text-end">{m.analytics_visibility()}</span>
+								<span class="analytics-published hidden">{m.analytics_table_published()}</span>
+								<span class="analytics-actions sr-only">{m.analytics_table_actions()}</span>
+							</div>
+							<div class="divide-y divide-border">
+								{#each contentItems as item (contentIdentity(item))}
+									{@const id = contentIdentity(item)}
+									{@const expanded = expandedContentID === id}
+									{@const itemEvidence = metricEvidence(item)}
+									<article data-testid="analytics-content-row">
+										<div class="analytics-content-grid grid min-w-0 gap-x-3 gap-y-2 px-3 py-3">
+											<div class="analytics-post min-w-0 text-sm">
+												{#if item.reference.publication_id}
+													<a
+														href={resolve('/publications/[id]', {
+															id: item.reference.publication_id
+														})}
+														class="line-clamp-2 font-medium hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+														>{contentLabel(item)}</a
+													>
+												{:else}
+													<p class="line-clamp-2 font-medium">{contentLabel(item)}</p>
+												{/if}
+												<p class="analytics-mobile-date mt-1 text-xs text-muted-foreground">
+													{formatDate(item.published_at)}
+												</p>
+											</div>
+											<div
+												class="analytics-destination flex min-w-0 items-center gap-2 text-sm"
+												data-testid="analytics-row-destinations"
+											>
+												<span
+													class={item.platform === 'youtube'
+														? 'flex shrink-0 items-center justify-center'
+														: 'flex size-7 shrink-0 items-center justify-center rounded-full border border-border bg-background'}
+												>
+													{#if item.platform === 'youtube'}
+														<span class="text-xs">YouTube</span>
+													{:else}
+														<PlatformIcon platform={item.platform} class="size-3.5" />
+													{/if}
+												</span>
+												{#if item.platform !== 'youtube' || renditionName(item) !== 'YouTube'}
+													<span class="min-w-0">
+														<span class="block truncate text-xs">{renditionName(item)}</span>
+													</span>
+												{/if}
+											</div>
+											<div
+												class="analytics-metric analytics-engagement flex items-baseline justify-between gap-2 text-sm"
+											>
+												<span class="analytics-row-label text-xs text-muted-foreground"
+													>{m.analytics_summary_engagement()}</span
+												>
+												<span class="font-medium tabular-nums"
+													>{hasEngagementMeasurement(item)
+														? formatNumber(item.engagement)
+														: '-'}</span
+												>
+											</div>
+											<div
+												class="analytics-metric analytics-views flex items-baseline justify-between gap-2 text-sm"
+											>
+												<span class="analytics-row-label text-xs text-muted-foreground"
+													>{m.analytics_visibility()}</span
+												>
+												<span class="font-medium tabular-nums"
+													>{item.visibility ? formatNumber(item.visibility.value) : '-'}</span
+												>
+											</div>
+											<div class="analytics-published hidden text-sm text-muted-foreground">
+												<span class="analytics-row-label">{m.analytics_table_published()}: </span>
+												{formatDate(item.published_at)}
+											</div>
+											<div class="analytics-actions flex w-full items-center justify-end gap-1">
+												{#if canEdit}
+													<Button
+														variant="ghost"
+														size="sm"
+														disabled={Boolean(repurposingReferenceKey)}
+														onclick={() => repurposeContent(item)}
+														data-testid={`analytics-repurpose-${id}`}
+													>
+														{repurposingReferenceKey === id
+															? m.analytics_repurposing()
+															: m.analytics_repurpose()}
+													</Button>
+												{/if}
+												<Button
+													variant="ghost"
+													size="icon-sm"
+													aria-label={expanded
+														? m.analytics_hide_details()
+														: m.analytics_show_details()}
+													title={expanded ? m.analytics_hide_details() : m.analytics_show_details()}
+													aria-expanded={expanded}
+													aria-controls={`analytics-content-${id.replace(':', '-')}`}
+													onclick={() => (expandedContentID = expanded ? '' : id)}
+													data-testid={`analytics-details-${id}`}
+												>
+													<ThemeIcon
+														role="chevron-down"
+														class={`size-4 transition-transform motion-reduce:transition-none ${expanded ? 'rotate-180' : ''}`}
+													/>
+												</Button>
+											</div>
+										</div>
+										{#if expanded}
+											<div
+												id={`analytics-content-${id.replace(':', '-')}`}
+												class="border-t border-border bg-muted/20 px-4 py-3"
+											>
+												{#if itemEvidence.length}
+													<div class="divide-y divide-border border-y border-border">
+														{#each itemEvidence as metric (metric.key)}
+															<div class="py-3 text-xs leading-5">
+																<div class="flex flex-wrap items-baseline justify-between gap-x-3">
+																	<p class="font-medium">{metric.label}</p>
+																	<p class="font-semibold tabular-nums">{metric.value}</p>
+																</div>
+																<dl class="mt-1 grid gap-x-4 text-muted-foreground sm:grid-cols-2">
+																	<div class="flex flex-wrap gap-x-1">
+																		<dt>{m.analytics_evidence_availability()}:</dt>
+																		<dd>{availabilityLabel(metric.availability)}</dd>
+																	</div>
+																	<div class="flex flex-wrap gap-x-1">
+																		<dt>{m.analytics_evidence_unit()}:</dt>
+																		<dd>{metricUnit(metric.metadata)}</dd>
+																	</div>
+																	<div class="flex flex-wrap gap-x-1">
+																		<dt>{m.analytics_evidence_aggregation()}:</dt>
+																		<dd>{aggregationLabel(metric.metadata?.aggregation)}</dd>
+																	</div>
+																	<div class="flex flex-wrap gap-x-1">
+																		<dt>{m.analytics_evidence_period()}:</dt>
+																		<dd>{metricPeriod(metric.metadata)}</dd>
+																	</div>
+																	<div class="flex flex-wrap gap-x-1 sm:col-span-2">
+																		<dt>{m.analytics_evidence_collection()}:</dt>
+																		<dd>
+																			{metric.collectedAt
+																				? formatDateTime(metric.collectedAt)
+																				: m.analytics_not_collected()}
+																		</dd>
+																	</div>
+																</dl>
+																{#if metricCaveat(metric.metadata?.aggregation)}
+																	<p class="mt-1 text-muted-foreground">
+																		{metricCaveat(metric.metadata?.aggregation)}
+																	</p>
+																{/if}
+															</div>
+														{/each}
+													</div>
+												{:else}
+													<p class="border-y border-border py-3 text-xs text-muted-foreground">
+														{m.analytics_evidence_availability()}: {availabilityLabel(
+															item.metric_availability
+														)}
+													</p>
+												{/if}
+												<div
+													class="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-border pt-3 text-xs text-muted-foreground"
+												>
+													<span
+														>{m.analytics_collected_at({
+															date: item.collected_at
+																? formatDateTime(item.collected_at)
+																: m.analytics_not_collected()
+														})}</span
+													>
+													{#if contentStatus(item)}<span>{contentStatus(item)}</span>{/if}
+													{#if item.external_url}
+														<Button
+															href={item.external_url}
+															target="_blank"
+															rel="noreferrer"
+															variant="ghost"
+															size="sm"
+														>
+															{m.analytics_open_native()}<ThemeIcon
+																role="external-link"
+																class="size-3.5"
+															/>
+														</Button>
+													{/if}
+												</div>
+											</div>
+										{/if}
+									</article>
+								{/each}
+							</div>
+						</div>
+						<div class="mt-4 flex flex-wrap items-center justify-between gap-3">
+							<div class="text-xs leading-5 text-muted-foreground">
+								<p>
+									{m.analytics_results_range_stored({
+										shown: contentItems.length,
+										total: overview?.content_total ?? contentItems.length
+									})}
+								</p>
+							</div>
+							{#if overview?.content_next_cursor}
+								<Button
+									variant="outline"
+									onclick={loadMoreContent}
+									disabled={loadingMore || syncing}
+								>
+									{loadingMore ? m.analytics_loading_more() : m.analytics_load_more()}
+								</Button>
+							{/if}
+						</div>
+					{/if}
+				</section>
+			{/if}
+			{#if overview?.last_synced_at && postScope !== 'imported'}
 				<p class="text-xs text-muted-foreground">
 					{m.analytics_last_updated({ date: formatDateTime(overview.last_synced_at) })}
 				</p>
@@ -1630,6 +1727,16 @@ FORM: Server-owned insights and content rows preserve source, period, sample, an
 </PageContainer>
 
 <style>
+	.analytics-stat {
+		container-type: inline-size;
+		overflow-wrap: anywhere;
+	}
+
+	.analytics-total {
+		font-size: clamp(1rem, 16cqi, 1.875rem);
+		line-height: 1.25;
+	}
+
 	.analytics-insights-grid {
 		grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
 	}

@@ -1,9 +1,220 @@
 import { randomUUID } from "node:crypto";
-import { expect, test } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import builtins from "../../apps/server/internal/services/themes/builtins.v1.json" with { type: "json" };
 import { authenticatePage, createWorkspace, registerUser } from "./helpers";
 
 const platforms = ["x", "threads", "bluesky", "mastodon", "linkedin"];
+
+async function openSourceSummary(
+  page: Page,
+  request: APIRequestContext,
+  scheme: "light" | "dark",
+  sparse = false,
+) {
+  const { token } = await registerUser(request, `analytics-source-${randomUUID()}@example.com`);
+  const workspace = await createWorkspace(request, token, "Studio reports");
+  await authenticatePage(page, token);
+  const account = { id: "sample-channel", platform: "youtube", username: "paperstudio" };
+  const reads: string[] = [];
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  const family = builtins.find((theme) => theme.id === "dither")!;
+  await page.route("**/api/v1/themes/resolved?**", (route) =>
+    route.fulfill({
+      json: {
+        id: family.id,
+        revision: family.revision,
+        name: family.name,
+        iconPack: family.iconPack,
+        source: "builtin",
+        requestedScheme: scheme,
+        scheme,
+        // SAFETY: The Dither fixture includes both color schemes.
+        manifest: family.schemes[scheme as keyof typeof family.schemes],
+        fonts: [],
+        assets: [],
+      },
+    }),
+  );
+  await page.route("**/api/v1/accounts?**", (route) =>
+    route.fulfill({
+      json: [
+        {
+          id: account.id,
+          platform: account.platform,
+          workspace_id: workspace.id,
+          account_username: account.username,
+          is_active: true,
+        },
+      ],
+    }),
+  );
+  await page.route("**/api/v1/account-features?**", (route) =>
+    route.fulfill({
+      json: [{ social_account_id: account.id, feature: "analytics", effective_enabled: true }],
+    }),
+  );
+  await page.route("**/api/v1/analytics/refresh", (route) => {
+    reads.push("refresh");
+    return route.fulfill({ json: { queued: 0 } });
+  });
+  const sample = {
+    account_id: account.id,
+    platform: account.platform,
+    username: account.username,
+    published_at: "2026-09-04T12:00:00Z",
+    collected_at: "2026-09-05T12:00:00Z",
+    status: "ok",
+    metrics: sparse ? {} : { views: 218, likes: 9 },
+    metric_metadata: {},
+  };
+  await page.route("**/api/v1/analytics?**", (route) => {
+    reads.push(route.request().url());
+    return route.fulfill({
+      json: {
+        range_days: 30,
+        pending_syncs: 0,
+        // A publication may have several destinations. The two samples below
+        // deliberately represent only a fraction of the aggregate populations.
+        publication_total: 11,
+        content_total: 14,
+        summary: {
+          followers: { value: 4321, measured: 1 },
+          visibility: { value: sparse ? 0 : 34567, measured: 14 },
+          engagement: { value: sparse ? 0 : 321, measured: sparse ? 0 : 14 },
+          views: { value: sparse ? 0 : 34567, measured: 14 },
+          impressions: { value: 0, measured: 0 },
+          reach: { value: 0, measured: 0 },
+          published: 14,
+        },
+        accounts: [
+          {
+            ...account,
+            account_supported: true,
+            content_supported: true,
+            status: "ok",
+            last_synced_at: sample.collected_at,
+            metrics: { followers: 4321 },
+          },
+        ],
+        content: [
+          {
+            ...sample,
+            title: "Binding a sketchbook",
+            reference: { type: "openpost", publication_id: "sample", rendition_id: "video" },
+            metric_availability: "available",
+            measurements: {},
+          },
+        ],
+        imported: {
+          total: 37,
+          measured: 29,
+          visibility: { value: sparse ? 0 : 1200000, measured: sparse ? 0 : 29 },
+          engagement: { value: sparse ? 0 : 9555, measured: 29 },
+          items: [{ ...sample, id: "external-sample", title: "Mixing watercolor pigments" }],
+        },
+        trends: { followers: [], engagement: [], views: [], visibility: [] },
+        insights: [],
+      },
+    });
+  });
+  await page.goto(`/analytics?workspace=${workspace.id}`);
+  await expect(page.getByTestId("analytics-scope-all")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("html")).toHaveAttribute("data-theme-scheme", scheme);
+  await page.evaluate(() => document.fonts.ready);
+  return { reads, errors };
+}
+
+async function expectSourceTotals(
+  page: Page,
+  selected: "all" | "managed" | "imported",
+  visibility: string | null,
+  engagement: string | null,
+  posts: string,
+) {
+  for (const scope of ["all", "managed", "imported"]) {
+    const control = page.getByTestId(`analytics-scope-${scope}`);
+    await expect(control).toHaveAttribute("aria-pressed", String(scope === selected));
+    await expect(control).toBeInViewport();
+  }
+  const totals = { visibility, engagement, followers: "4,321", posts };
+  for (const [key, value] of Object.entries(totals)) {
+    const tile = page.getByTestId(`analytics-tile-${key}`);
+    if (value === null) {
+      await expect(tile.getByRole("img", { name: /^[\d,]+$/ })).toHaveCount(0);
+      await expect(tile.getByText("-", { exact: true })).toBeVisible();
+    } else {
+      await expect(tile.getByRole("img", { name: value, exact: true })).toBeVisible();
+    }
+    expect(await tile.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+}
+
+for (const scheme of ["light", "dark"] as const) {
+  for (const width of [1280, 390, 320]) {
+    test.describe(`analytics summary ${scheme} ${width}`, () => {
+      test.use({
+        colorScheme: scheme,
+        contextOptions: { reducedMotion: "reduce" },
+        hasTouch: width < 768,
+        locale: "en-US",
+        viewport: { width, height: 900 },
+      });
+      test("post source totals use all matching posts without reloading", async ({
+        page,
+        request,
+      }, testInfo) => {
+        const { reads, errors } = await openSourceSummary(page, request, scheme);
+        await expectSourceTotals(page, "all", "1,234,567", "9,876", "51");
+        const initialReads = [...reads];
+        const controls = await page.getByTestId(/^analytics-scope-/).evaluateAll((buttons) =>
+          buttons.map((button) => {
+            const { top, height } = button.getBoundingClientRect();
+            return { top, height };
+          }),
+        );
+        expect(controls).toHaveLength(3);
+        expect(new Set(controls.map((item) => item.top)).size).toBe(1);
+        if (width < 768) expect(controls.every((item) => item.height >= 44)).toBe(true);
+        await page.screenshot({ path: testInfo.outputPath("scope.png") });
+
+        const managed = page.getByTestId("analytics-scope-managed");
+        await managed.focus();
+        await managed.press("Enter");
+        await expect(managed).toBeFocused();
+        await expectSourceTotals(page, "managed", "34,567", "321", "14");
+
+        const imported = page.getByTestId("analytics-scope-imported");
+        await imported.focus();
+        await imported.press("Space");
+        await expect(imported).toBeFocused();
+        await expectSourceTotals(page, "imported", "1,200,000", "9,555", "37");
+        await expect(page.getByLabel("Sort content", { exact: true })).toBeVisible();
+        await expect(page.getByTestId("analytics-imported-posts")).toBeVisible();
+        await expect(page.getByTestId("analytics-export")).toHaveCount(0);
+        await page.screenshot({ path: testInfo.outputPath("scope-imported.png") });
+        await page.getByTestId("analytics-scope-all").click();
+        await expectSourceTotals(page, "all", "1,234,567", "9,876", "51");
+        expect(reads).toEqual(initialReads);
+        expect(errors).toEqual([]);
+      });
+    });
+  }
+}
+
+test("post source totals distinguish measured zero from missing", async ({ page, request }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const { reads, errors } = await openSourceSummary(page, request, "light", true);
+  await expectSourceTotals(page, "all", "0", "0", "51");
+  const initialReads = [...reads];
+  await page.getByTestId("analytics-scope-managed").click();
+  await expectSourceTotals(page, "managed", "0", null, "14");
+  await page.getByTestId("analytics-scope-imported").click();
+  await expectSourceTotals(page, "imported", null, "0", "37");
+  expect(reads).toEqual(initialReads);
+  expect(errors).toEqual([]);
+});
 
 test("native repurpose restores its authorized Workspace before resolving the source", async ({
   page,
