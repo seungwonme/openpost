@@ -31,14 +31,17 @@ func SupportsImportedReport(provider string) bool {
 }
 
 type ImportedReportRequest struct {
-	WorkspaceID     string
-	AccountID       string
-	After           string
-	Limit           int
-	AccountInsights bool
-	Retention       bool
-	ThumbnailReach  bool
-	CreateReachJob  bool
+	WorkspaceID        string
+	AccountID          string
+	After              string
+	Limit              int
+	AccountInsights    bool
+	Retention          bool
+	ThumbnailReach     bool
+	CreateReachJob     bool
+	FastMetrics        bool // Scheduled lifetime counters only. Operator reports retain their full detail.
+	scheduled          *importedSync
+	requiredActivation string
 }
 
 func (r ImportedReportRequest) accountReport() bool {
@@ -102,17 +105,11 @@ func (s *Service) ImportedReport(ctx context.Context, imports *postimport.Servic
 	}
 	now := s.now().UTC()
 	report = ImportedReport{WorkspaceID: account.WorkspaceID, AccountID: account.ID, Platform: account.Platform, ObservedAt: now, Status: platform.AnalyticsStatusOK}
-	var posts []models.ImportedPost
-	if !req.accountReport() {
-		posts, err = s.reportPage(ctx, req, account, now)
-		if err != nil || len(posts) == 0 {
-			return report, err
-		}
-		report.NextAfter = req.After
-	}
-	if err := s.reserveReport(ctx, account, now); err != nil {
+	posts, err := s.reservePage(ctx, &req, account, &report)
+	if err != nil || (len(posts) == 0 && !req.accountReport()) {
 		return report, err
 	}
+	report.NextAfter = req.After
 	// Only the normal token manager may refresh a grant. A provider failure
 	// stops this page and is converted to a safe, persisted retry boundary.
 	token, err := s.analyticsAccessToken(ctx, adapter, account.ID)
@@ -134,18 +131,29 @@ func (s *Service) ImportedReport(ctx context.Context, imports *postimport.Servic
 	default:
 		err = s.measureReportPage(ctx, imports, req, account, adapter, token, posts, &report)
 	}
-	// The reservation outlives the command in a crash. Release it on success,
-	// or replace it with the provider's rate limit on failure.
+	return s.settlePage(ctx, imports, req, account, report, err)
+}
+
+// Keep the lease until the attempt clock is stored. On a storage failure
+// leave its short crash deadline intact rather than immediately re-reading.
+func (s *Service) settlePage(ctx context.Context, imports *postimport.Service, req ImportedReportRequest, account models.SocialAccount, report ImportedReport, cause error) (ImportedReport, error) {
 	settle, cancelSettle := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelSettle()
-	if settleErr := s.finishReport(settle, &report, err); settleErr != nil {
-		return ImportedReport{}, settleErr
+	if cause != nil {
+		if err := s.finishReport(settle, &report, cause); err != nil {
+			return ImportedReport{}, err
+		}
 	}
-	if checkErr := s.checkReportAccount(settle, imports, req, account); checkErr != nil {
-		return ImportedReport{}, checkErr
+	if err := s.checkReportAccount(settle, imports, req, account); err != nil {
+		return ImportedReport{}, err
 	}
 	if err := s.storeLiveReport(settle, account, req, report); err != nil {
 		return ImportedReport{}, err
+	}
+	if cause == nil {
+		if err := s.finishReport(settle, &report, nil); err != nil {
+			return ImportedReport{}, err
+		}
 	}
 	return report, nil
 }
@@ -173,6 +181,9 @@ func (s *Service) loadReportAccount(ctx context.Context, imports *postimport.Ser
 	if err != nil || !state.Enabled || state.Platform != account.Platform {
 		return account, errors.New("native imports must be enabled for this account")
 	}
+	if req.scheduled != nil && state.ID != req.scheduled.ActivationID {
+		return account, errors.New("native post activation changed")
+	}
 	if state.Status == string(platform.NativePostRateLimited) && state.NextEligibleAt.After(s.now()) {
 		return account, errors.New("native post reads are rate limited")
 	}
@@ -183,6 +194,15 @@ func (s *Service) reportAccount(ctx context.Context, imports *postimport.Service
 	account, err := s.loadReportAccount(ctx, imports, req)
 	if err != nil {
 		return account, nil, err
+	}
+	if req.requiredActivation != "" {
+		if imports == nil {
+			return account, nil, errors.New("missing import service")
+		}
+		state, err := imports.Status(ctx, req.WorkspaceID, req.AccountID)
+		if err != nil || state.ID != req.requiredActivation || !state.Enabled || state.Platform != account.Platform {
+			return account, nil, errors.New("native post activation changed")
+		}
 	}
 	return s.authorizeReportAccount(ctx, account, req)
 }
@@ -239,8 +259,9 @@ func visibleReportPosts(q *bun.SelectQuery, account models.SocialAccount, now ti
 }
 
 type reportCandidate struct {
-	ID, ProviderPostID, ExternalURL string
-	PublishedAt, LastAttemptedAt    time.Time
+	Empty                                       bool
+	ID, ProviderPostID, ExternalURL             string
+	PublishedAt, LastAttemptedAt, LastSuccessAt time.Time
 }
 
 // A delivery can resolve after import. Apply the dashboard's normalized
@@ -256,7 +277,7 @@ func (s *Service) walkReportPosts(ctx context.Context, account models.SocialAcco
 	}
 	q := visibleReportPosts(s.db.NewSelect().Model((*models.ImportedPost)(nil)), account, now).
 		Column("id", "provider_post_id", "published_at", "external_url").
-		ColumnExpr("m.last_attempted_at").
+		ColumnExpr("m.last_attempted_at, m.last_success_at, CASE WHEN m.last_success_at IS NOT NULL AND m.metrics_json = '{}' THEN TRUE ELSE FALSE END AS empty").
 		Join(`LEFT JOIN analytics_sync_states AS m ON m.subject_type = ? AND m.subject_id = ?TableAlias.id
 			AND m.workspace_id = ?TableAlias.workspace_id AND m.social_account_id = ?TableAlias.social_account_id
 			AND m.platform = ?TableAlias.platform`, subjectImportedPost).
@@ -309,6 +330,9 @@ func importedOutputProfile(provider, permalink string) string {
 }
 
 func (s *Service) measureReportPage(ctx context.Context, imports *postimport.Service, req ImportedReportRequest, account models.SocialAccount, adapter platform.AnalyticsAdapter, token string, posts []models.ImportedPost, report *ImportedReport) error {
+	if batch, ok := adapter.(platform.BatchContentAnalyticsAdapter); req.FastMetrics && !req.Retention && ok {
+		return s.measureImportedBatch(ctx, imports, req, account, batch, token, posts, report)
+	}
 	for _, post := range posts[:min(req.Limit, len(posts))] {
 		if err := s.checkReportAccount(ctx, imports, req, account); err != nil {
 			return err
@@ -394,4 +418,28 @@ func (s *Service) finishReport(ctx context.Context, report *ImportedReport, caus
 	_, err := s.db.NewUpdate().Model((*models.AnalyticsSyncState)(nil)).Set("status = ?", status).
 		Set("next_sync_at = ?", report.RetryAt).Set("updated_at = ?", now).Where("id = ? AND last_attempted_at = ?", id, report.ObservedAt).Exec(ctx)
 	return err
+}
+
+func (s *Service) reservePage(ctx context.Context, req *ImportedReportRequest, account models.SocialAccount, report *ImportedReport) ([]models.ImportedPost, error) {
+	now := report.ObservedAt
+	// Validate operator cursors before admission. For background work the
+	// eligibility decision must use the last committed attempts under lease.
+	var posts []models.ImportedPost
+	var err error
+	if req.scheduled == nil && !req.accountReport() {
+		posts, err = s.reportPage(ctx, *req, account, now)
+		if err != nil || len(posts) == 0 {
+			return posts, err
+		}
+	}
+	if err = s.reserveReport(ctx, account, now); err != nil {
+		return nil, err
+	}
+	if req.scheduled != nil {
+		posts, req.FastMetrics, err = s.scheduledPosts(ctx, account, *req.scheduled, now)
+		if err != nil || len(posts) == 0 {
+			return nil, errors.Join(err, s.finishReport(ctx, report, nil))
+		}
+	}
+	return posts, nil
 }

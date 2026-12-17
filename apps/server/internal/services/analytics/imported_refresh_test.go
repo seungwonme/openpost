@@ -11,7 +11,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestImportedRefreshOncePerDayAndNewBeforeStale(t *testing.T) {
+// Run an admitted page once, keeping the real queue identity until it completes.
+func runImportJob(t *testing.T, s *Service, account models.SocialAccount, manual bool) bool {
+	t.Helper()
+	ctx := t.Context()
+	if s.importedRefresh == nil {
+		return false
+	}
+	n, err := s.enqueueImportedJobs(ctx, []models.SocialAccount{account}, manual, s.now())
+	require.NoError(t, err)
+	if n == 0 {
+		return false
+	}
+	require.Equal(t, 1, n)
+	again, err := s.enqueueImportedJobs(ctx, []models.SocialAccount{account}, manual, s.now())
+	require.NoError(t, err)
+	require.Zero(t, again)
+	var job models.Job
+	require.NoError(t, s.db.NewSelect().Model(&job).Where("type = ? AND status = ?", JobTypeImportedSync, "pending").Scan(ctx))
+	require.NoError(t, s.HandleJob(ctx, job.Type, job.Payload))
+	_, err = s.db.NewUpdate().Model(&job).Set("status = ?", "completed").WherePK().Exec(ctx)
+	require.NoError(t, err)
+	return true
+}
+func TestImportedRefreshIndependentOfAccountAndNewBeforeStale(t *testing.T) {
 	s, imports, adapter, account, _ := reportFixture(t, "threads")
 	ctx := t.Context()
 	start := s.now()
@@ -27,27 +50,22 @@ func TestImportedRefreshOncePerDayAndNewBeforeStale(t *testing.T) {
 	}
 	require.NoError(t, s.syncAccount(ctx, account.ID))
 	require.Empty(t, adapter.received, "no opt-in from the operator")
+	require.False(t, runImportJob(t, s, account, false))
 	s.SetImportedRefresh(imports)
 	require.NoError(t, s.syncAccount(ctx, account.ID))
-	require.Len(t, adapter.received, 3)
-	require.Equal(t, []string{"remote-e"}, adapter.received[0].ExternalIDs)
-	require.Equal(t, []string{"remote-c"}, adapter.received[2].ExternalIDs)
-	state, err := s.loadState(ctx, subjectImportedRefresh, account.ID)
-	require.NoError(t, err)
-	require.NotNil(t, state)
-	require.Equal(t, string(platform.AnalyticsStatusOK), state.Status)
-	now = start.Add(24*time.Hour - time.Second)
-	require.NoError(t, s.syncAccount(ctx, account.ID))
-	require.Len(t, adapter.received, 3, "the two remaining unmeasured posts must wait")
-	now = start.Add(24 * time.Hour)
-	require.NoError(t, s.syncAccount(ctx, account.ID))
+	require.Empty(t, adapter.received, "account collection no longer drives post reads")
+	require.True(t, runImportJob(t, s, account, false))
 	require.Len(t, adapter.received, 5)
-	require.Equal(t, []string{"remote-b"}, adapter.received[3].ExternalIDs)
-	require.Equal(t, []string{"remote-a"}, adapter.received[4].ExternalIDs)
-	now = start.Add(48 * time.Hour)
-	require.NoError(t, s.syncAccount(ctx, account.ID))
-	require.Len(t, adapter.received, 8)
+	require.Equal(t, []string{"remote-e"}, adapter.received[0].ExternalIDs)
+	now = start.Add(15*time.Minute - time.Second)
+	require.False(t, runImportJob(t, s, account, false))
+	now = start.Add(15 * time.Minute)
+	require.True(t, runImportJob(t, s, account, false))
+	require.Len(t, adapter.received, 7)
 	require.Equal(t, []string{"remote-e"}, adapter.received[5].ExternalIDs)
+	now = start.Add(time.Hour)
+	require.True(t, runImportJob(t, s, account, false))
+	require.Len(t, adapter.received, 12)
 }
 
 func TestImportedRefreshHonorsAccountAndImportGates(t *testing.T) {
@@ -84,9 +102,7 @@ func TestImportedRefreshHonorsAccountAndImportGates(t *testing.T) {
 			}
 			require.NoError(t, s.syncAccount(ctx, account.ID))
 			require.Empty(t, adapter.received)
-			claim, err := s.loadState(ctx, subjectImportedRefresh, account.ID)
-			require.NoError(t, err)
-			require.Nil(t, claim)
+			require.False(t, runImportJob(t, s, account, false))
 		})
 	}
 }
@@ -101,14 +117,16 @@ func TestImportedRefreshSkipsFreshNeighborsAndRespectsExistingClaim(t *testing.T
 	require.Len(t, adapter.received, 1)
 	require.Equal(t, []string{"remote-b"}, adapter.received[0].ExternalIDs)
 	s.SetImportedRefresh(imports)
-	require.NoError(t, s.syncAccount(ctx, account.ID))
-	require.Len(t, adapter.received, 2, "stop the new page before the fresh neighbor")
+	require.True(t, runImportJob(t, s, account, false))
+	require.Len(t, adapter.received, 3, "a fresh neighbor must not consume the page or prevent later reads")
 	require.Equal(t, []string{"remote-c"}, adapter.received[1].ExternalIDs)
+	require.Equal(t, []string{"remote-a"}, adapter.received[2].ExternalIDs)
+	require.False(t, runImportJob(t, s, account, true), "manual refresh also respects fresh observations")
 	at := s.now().UTC().Truncate(time.Microsecond)
-	require.False(t, s.claimImportedRefresh(ctx, account, at.Add(24*time.Hour-time.Microsecond)))
-	// A crash before a provider response must not release the reservation.
-	require.True(t, s.claimImportedRefresh(ctx, account, at.Add(24*time.Hour)))
-	require.False(t, s.claimImportedRefresh(ctx, account, at.Add(24*time.Hour)))
+	require.NoError(t, s.reserveReport(ctx, account, at))
+	now := at.Add(time.Minute)
+	s.now = func() time.Time { return now }
+	require.False(t, runImportJob(t, s, account, false), "an active provider lease must prevent another request")
 }
 
 func TestImportedReportsAndRefreshSkipLaterManagedReceipts(t *testing.T) {
@@ -139,11 +157,7 @@ func TestImportedReportsAndRefreshSkipLaterManagedReceipts(t *testing.T) {
 	report, err := s.ImportedReport(ctx, imports, req)
 	require.NoError(t, err)
 	require.Equal(t, "c", report.NextAfter)
-	after, limit, err := s.importedRefreshPage(ctx, account, s.now())
-	require.NoError(t, err)
-	require.Equal(t, "c", after, "the cursor must name the previous visible row")
-	require.Equal(t, 1, limit)
-	require.NoError(t, s.syncAccount(ctx, account.ID))
+	require.True(t, runImportJob(t, s, account, false))
 	require.Len(t, adapter.received, 2)
 	require.Equal(t, []string{"remote-c"}, adapter.received[0].ExternalIDs)
 	require.Equal(t, []string{"remote-a"}, adapter.received[1].ExternalIDs)
@@ -162,9 +176,7 @@ func TestImportedRefreshDoesNotClaimBudgetForManagedPosts(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.NoError(t, s.syncAccount(ctx, account.ID))
-	claim, err := s.loadState(ctx, subjectImportedRefresh, account.ID)
-	require.NoError(t, err)
-	require.Nil(t, claim)
+	require.False(t, runImportJob(t, s, account, false))
 	report, err := s.ImportedReport(ctx, imports, req)
 	require.NoError(t, err)
 	require.Empty(t, report.Posts)
@@ -183,6 +195,7 @@ func TestImportedRefreshStopsOnFirstFailureAndKeepsAccountSuccess(t *testing.T) 
 			}
 			ctx := t.Context()
 			require.NoError(t, s.syncAccount(ctx, account.ID))
+			require.True(t, runImportJob(t, s, account, false))
 			require.Len(t, adapter.received, 1)
 			stored, err := s.loadState(ctx, subjectAccount, account.ID)
 			require.NoError(t, err)
@@ -192,6 +205,7 @@ func TestImportedRefreshStopsOnFirstFailureAndKeepsAccountSuccess(t *testing.T) 
 			start := s.now()
 			s.now = func() time.Time { return start.Add(25 * time.Hour) }
 			require.NoError(t, s.syncAccount(ctx, account.ID))
+			require.False(t, runImportJob(t, s, account, true))
 			require.Len(t, adapter.received, 1, "provider refusal still applies")
 		})
 	}

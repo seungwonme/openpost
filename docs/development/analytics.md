@@ -10,7 +10,7 @@ This page is for contributors changing analytics collection, storage, or present
 
 The web dashboard opens with all networks selected. The source selector combines the filtered OpenPost destination count and [native post library](native-post-imports.md) count or shows either source separately. A publication sent to two accounts contributes two posts. The API still exposes `publication_total` for distinct authored publications. Measuring an import never creates a publication or makes that post eligible for repurposing.
 
-The header adds visibility, engagement and their measured counts from the full server summaries after provider identity reconciliation. It never derives totals from the visible page. Missing observations display as a dash. The date filter selects posts by publication date and the cards show their latest available cumulative measurements. Followers belong to accounts and count once across sources. A partial follower delta shows how many selected accounts supplied a comparison. Imported posts have no daily series. The chart labels the scope of OpenPost changes, and the imported view omits the publication chart and publication-only actions.
+The header adds visibility, engagement and their measured counts from the full server summaries after provider identity reconciliation. It never derives totals from the visible page. Missing observations display as a dash. The date filter selects posts by publication date and the cards show their latest available cumulative measurements. Followers belong to accounts and count once across sources. A partial follower delta shows how many selected accounts supplied a comparison. Imported posts have windowed changes from measured history. The chart labels the scope of OpenPost changes, and the imported view omits the publication chart and publication-only actions.
 
 The publishing `platform.Adapter` remains unchanged. `platform.CommentAdapter`, `platform.EngagementAdapter`, and `platform.MessagingAdapter` stay separate from analytics. Each read path has its own access checks, cursors, data limits, and audit records.
 
@@ -25,21 +25,36 @@ Snapshots include workspace and provider identity for scoped queries and deletio
 
 ## Jobs and cadence
 
-The worker handles `analytics_sweep`, `analytics_account_sync`, and `analytics_rendition_sync`. A partial unique job index prevents duplicate active work for the same subject. The sweep runs every 15 minutes, queues only due subjects, and always schedules its successor.
+The worker uses `analytics_sweep`, `analytics_account_sync`, `analytics_rendition_sync` and `analytics_imported_sync`. Database constraints prevent two active jobs for the same subject. A running sweep may schedule its single pending successor. A continuation page keeps the original cutoff, the account and the import activation ID. Each page rechecks authorization and reserves the same per-account lease as an operator report. A completed page stores observations before releasing the lease.
 
-Explicit Workspace refreshes can collect published renditions of any age through the existing permission, readiness, deduplication, and rate-limit gates. Background collection retains its seven-day eligibility window.
+With the self-hosted setting `OPENPOST_IMPORTED_ANALYTICS_REFRESH_ENABLED=true`, the analytics worker looks for due work every five minutes. The independent discovery worker checks enabled [native post imports](native-post-imports.md) on its own schedule. Instagram, Threads, YouTube, TikTok and eligible LinkedIn accounts use an hourly profile check. Meta account reports use six-hour windows and YouTube account reports use daily windows when the previous measurements and grant are still reusable. Missing or changed grants require a new authorization check. New reporting data can arrive later than profile counters.
 
-Account checks start on a daily cadence. Rendition checks use 1, 3, 12, and 24 hour bands until day 7. Repeated unchanged results can increase the current interval to 8× its base cadence. Stored backoff and `Retry-After` apply to scheduled and manual refresh alike.
+| Age of post | Target interval for cumulative post metrics |
+|---|---|
+| Under 6 hours | 15 minutes |
+| 6 to under 24 hours | 30 minutes |
+| 1 to under 3 days | 1 hour |
+| 3 to under 7 days | 3 hours |
+| 7 to under 30 days | 12 hours |
+| 30 days or older | 72 hours |
 
-Permission and unsupported states do not consume provider quota. OpenPost re-evaluates them during sweeps so reconnects and newly added adapter support recover without manual database changes. Rate limits preserve the last successful values and use the provider's retry hint when available.
+The selected accounts must have analytics enabled. Imported posts also require enabled imports. The schedule leaves room for dispatch delay, published-post availability, provider quotas and retry deadlines. Without this setting, the standard daily account schedule and first-week publication checks apply. X keeps its original cost policy and has no import reader.
 
-The sweep uniqueness rule applies to pending sweeps. A running sweep can queue its successor, and worker recovery marks a stale running sweep complete when that successor already exists. Do not broaden the sweep index to pending and processing rows without changing this lifecycle.
+A jump of at least 100 views or impressions can shorten the next check to 30 minutes if the counter also grew by at least 10 percent or averaged 100 new exposures per hour. The comparison requires the same counter, a positive interval and samples at most four days apart. Empty results keep earlier measurements and defer the next attempt for at least a day. The worker respects provider restrictions and only resumes a local configuration failure after the current checks pass.
+
+Each pass selects up to 10 managed destinations per account in the background. Imported reads use up to two pages of ten posts per account per sweep. A manual workspace refresh can schedule up to 50 import pages per account and skips attempts less than 15 minutes old. New and rising posts take priority. After 75 percent of the local hourly limit, background updates defer ordinary older posts. The rolling limits are 80 observed posts for Instagram, Threads and LinkedIn, and 240 for YouTube and TikTok. These are local workload estimates. Actual API cost depends on batching and the provider. Both paths obey provider retry deadlines. Fast TikTok and YouTube reads check each video ID separately in the batch response. Detailed YouTube video reads run on the first eligible check of a UTC half-day and on manual refresh.
+
+## History and reporting
+
+The `analytics_imported_history` table keeps scoped timestamped counters, including measured zeroes. Its lifetime is 22 days for YouTube and 90 days for other providers. The worker preserves an existing observation at its actual capture time when replacing it. A fast refresh cannot extend the expiry of older YouTube detail fields. The account, post, and workspace identities constrain reads and deletion.
+
+The dashboard reports signed visibility changes over one hour, one day and one week, plus the number of comparable posts per window. It ranks up to five rising posts by the shortest comparable window and the actual elapsed hours. Post-age milestones show the cumulative value near 1, 6 and 24 hours after publication. Sparse samples leave gaps. The page includes the latest observed and estimated next collection times when known.
+
+For private, additional snapshots set `OPENPOST_ANALYTICS_SUPPLEMENTAL_ENABLED=true` alongside the self-hosted refresh flag. The worker can read Instagram audience demographics daily, YouTube traffic sources twice daily, and a rotating sample of one recent YouTube video's retention per 12-hour interval. `OPENPOST_ANALYTICS_REACH_ENABLED=true` also allows daily downloads from existing thumbnail reporting jobs. No worker creates a reporting job, changes a grant or requests an upgrade. The `analytics_supplemental` store holds at most one normalized table set per account and kind for up to 22 days. Disconnection or a changed grant or activation invalidates it. These operator-only tables do not contribute to exposure totals.
 
 ## API and UI
 
-For a self-hosted instance, `OPENPOST_IMPORTED_ANALYTICS_REFRESH_ENABLED=true` allows a successful account sync to measure up to three eligible imported posts per account in a rolling 24-hour window. The import and analytics choices must both be enabled. The worker prioritizes unmeasured posts and then rotates older measurements. The next update also depends on the account sync cadence.
-
-The first result page includes a separate `imported` summary and up to 500 read-only items in the requested order. Account, date and workspace filters apply before the summary. The UI displays ten at a time. Narrow the selection for larger libraries. Publication exports, trends, highlights and repurpose actions keep their original scope. The UI refreshes local results after queue admission and checks again while `pending_syncs` reports due or running jobs in the current workspace.
+The first result page includes a separate `imported` summary and up to 500 read-only items in the requested order. Account, date and workspace filters apply before the summary. The UI displays ten at a time. Narrow the selection for larger libraries. Publication exports, trends, highlights and repurpose actions keep their original scope. The UI refreshes local results after queue admission and checks again while `pending_syncs` reports due or running jobs and queued import continuations in the current workspace.
 
 `GET /api/v1/analytics` serves stored data and prunes expired YouTube cache entries. The account, sort, range, and offset are bound into the opaque next cursor. It returns flat content references for OpenPost publications, metric metadata, and server-owned insights calculated before content pagination. Account growth remains explicitly account-wide. Page reads never call a provider.
 

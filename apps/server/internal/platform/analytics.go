@@ -110,6 +110,7 @@ type AccountAnalyticsSupportResolver interface {
 }
 
 type AccountAnalyticsRequest struct {
+	ProfileOnly          bool // Skip slower reporting-period requests during a profile refresh.
 	AccountID            string
 	GrantedScopes        []string
 	CapabilityState      map[string]string

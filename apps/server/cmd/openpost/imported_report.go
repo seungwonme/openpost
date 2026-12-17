@@ -29,7 +29,7 @@ import (
 const importedReportUsage = "       openpost imported-analytics --workspace-id UUID --account-id UUID [--store-report | --enable-history | --recheck-threads-reposts | --account-insights | --thumbnail-reach | --create-reach-job | [--retention | --limit 1..10] [--after UUID]]\n" +
 	"       Post reports save eligible measurements for the workspace dashboard.\n" +
 	"       --store-report reads one previous post report from stdin without contacting a provider.\n" +
-	"       --enable-history queues a one-time history import. For a new account it also enables daily imports of future posts. It respects an explicit opt-out.\n" +
+	"       --enable-history queues a one-time history import. For a new account it also enables ongoing imports of future posts. It respects an explicit opt-out.\n" +
 	"       --recheck-threads-reposts queues a fresh pass over completed Threads history to classify reposts and import missing originals.\n" +
 	"       --account-insights reads account breakdowns for Instagram or YouTube.\n" +
 	"       --thumbnail-reach reads the latest available YouTube thumbnail report.\n" +

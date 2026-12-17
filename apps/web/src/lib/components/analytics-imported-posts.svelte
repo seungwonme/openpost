@@ -2,6 +2,7 @@
 	import { tick } from 'svelte';
 	import type { components } from '$lib/api/types';
 	import { analyticsMetricLabel } from '$lib/analytics-metric-label';
+	import AnalyticsGrowthPost, { sourceLink } from '$lib/components/analytics-growth-post.svelte';
 	import EmptyState from '$lib/components/empty-state.svelte';
 	import SectionHeading from '$lib/components/section-heading.svelte';
 	import { Button } from '$lib/components/ui/button';
@@ -28,16 +29,6 @@
 		if (event.detail === 0) {
 			await tick();
 			document.getElementById(id + '-toggle-' + firstNew)?.focus();
-		}
-	}
-
-	function sourceLink(url?: string) {
-		if (!url || !/^https:\/\/[^/]/i.test(url) || /[\s\\]/.test(url)) return;
-		try {
-			const parsed = new URL(url);
-			if (parsed.hostname && !parsed.username && !parsed.password) return parsed.href;
-		} catch {
-			return;
 		}
 	}
 
@@ -197,6 +188,9 @@
 							{@const status = collectionStatus(item.status)}
 							{#if item.title && item.excerpt && item.excerpt !== item.title}
 								<p class="text-sm whitespace-pre-line">{item.excerpt}</p>
+							{/if}
+							{#if item.growth}
+								<AnalyticsGrowthPost growth={item.growth} />
 							{/if}
 							{#if metrics.length}
 								<dl class="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3 lg:grid-cols-4">

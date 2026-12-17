@@ -30,6 +30,7 @@ import (
 const (
 	JobTypeSweep         = jobregistry.TypeAnalyticsSweep
 	JobTypeAccountSync   = jobregistry.TypeAnalyticsAccount
+	JobTypeImportedSync  = jobregistry.TypeAnalyticsImported
 	JobTypeRenditionSync = jobregistry.TypeAnalyticsRendition
 
 	subjectAccount   = "account"
@@ -48,17 +49,19 @@ type FeatureGate interface {
 }
 
 type Service struct {
-	db               *bun.DB
-	tokenSource      TokenSource
-	providersMu      sync.RWMutex
-	providers        map[string]platform.Adapter
-	sources          map[string]platform.AnalyticsAdapter
-	now              func() time.Time
-	featureGate      FeatureGate
-	importedRefresh  *postimport.Service
-	readiness        *providerreadiness.Service
-	usage            *usage.Service
-	cursorSigningKey []byte
+	db                  *bun.DB
+	tokenSource         TokenSource
+	providersMu         sync.RWMutex
+	providers           map[string]platform.Adapter
+	sources             map[string]platform.AnalyticsAdapter
+	now                 func() time.Time
+	featureGate         FeatureGate
+	importedRefresh     *postimport.Service
+	supplementalEnabled bool
+	supplementalReach   bool
+	readiness           *providerreadiness.Service
+	usage               *usage.Service
+	cursorSigningKey    []byte
 }
 
 func NewService(db *bun.DB, tokenSource TokenSource) *Service {
@@ -167,6 +170,8 @@ func (s *Service) HandleJob(ctx context.Context, jobType, payload string) error 
 	switch jobType {
 	case JobTypeSweep:
 		return s.handleSweep(ctx)
+	case JobTypeImportedSync:
+		return s.handleImportedSync(ctx, payload)
 	case JobTypeAccountSync:
 		var input struct {
 			AccountID string `json:"account_id"`
@@ -193,10 +198,17 @@ func (s *Service) RefreshWorkspace(ctx context.Context, workspaceID string) (int
 }
 
 func (s *Service) handleSweep(ctx context.Context) error {
-	if err := s.ScheduleSweep(ctx, s.now().Add(sweepInterval)); err != nil {
+	interval := sweepInterval
+	if s.importedRefresh != nil {
+		interval = 5 * time.Minute
+	}
+	if err := s.ScheduleSweep(ctx, s.now().Add(interval)); err != nil {
 		return err
 	}
 	if err := dataretention.PurgeYouTube(ctx, s.db, s.now(), "", ""); err != nil {
+		return err
+	}
+	if err := s.pruneImportedHistory(ctx, s.now()); err != nil {
 		return err
 	}
 	var workspaces []string
@@ -236,7 +248,11 @@ func (s *Service) enqueueWorkspace(ctx context.Context, workspaceID string, forc
 		return queued, err
 	}
 	renditionJobs, err := s.enqueueRenditionJobs(ctx, renditions, accountByID, force, now)
-	return queued + renditionJobs, err
+	if err != nil || s.importedRefresh == nil {
+		return queued + renditionJobs, err
+	}
+	importJobs, err := s.enqueueImportedJobs(ctx, accounts, force, now)
+	return queued + renditionJobs + importJobs, err
 }
 
 func (s *Service) listAnalyticsAccounts(ctx context.Context, workspaceID string) ([]models.SocialAccount, error) {
@@ -285,11 +301,11 @@ func (s *Service) enqueueAccountJob(ctx context.Context, account models.SocialAc
 	if missing := platform.MissingAnalyticsScopes(account.GrantedScopes, support.AccountRequiredScopes); len(missing) > 0 {
 		return false, s.recordUnavailable(ctx, subjectAccount, account.ID, account, platform.AnalyticsStatusPermissionRequired, "missing_scope", missingScopeMessage(missing))
 	}
-	due, err := s.subjectDue(ctx, subjectAccount, account.ID, now)
+	due, err := s.collectionDue(ctx, account, subjectAccount, account.ID, time.Time{}, now, force)
 	if err != nil {
 		return false, err
 	}
-	if !force && !due {
+	if !due {
 		return false, nil
 	}
 	payload, err := json.Marshal(struct {
@@ -308,11 +324,16 @@ func (s *Service) listAnalyticsRenditions(ctx context.Context, workspaceID strin
 		Where("publication.workspace_id = ?", workspaceID).
 		Where("publication.status = ?", models.PublicationStatusPublished).
 		Where("rendition.status = ?", models.RenditionStatusPublished)
-	// Background collection keeps its existing bounded cadence. An explicit
-	// Workspace refresh can collect older published content through the same
-	// permission, provider-readiness, deduplication, and rate-limit gates.
+	// Prioritize new posts on the first sweep of an existing installation.
+	// Regular checks also revisit older supported destinations when due.
+	query = query.OrderExpr("COALESCE(publication.actual_run_at, publication.updated_at) DESC, rendition.id DESC")
 	if !force {
-		query = query.Where("COALESCE(publication.actual_run_at, publication.updated_at) >= ?", now.Add(-7*24*time.Hour))
+		floor := now.Add(-7 * 24 * time.Hour)
+		if s.importedRefresh == nil {
+			query = query.Where("COALESCE(publication.actual_run_at, publication.updated_at) >= ?", floor)
+		} else {
+			query = query.Where("(COALESCE(publication.actual_run_at, publication.updated_at) >= ? OR rendition.platform IN (?))", floor, bun.List(adaptiveProviders))
+		}
 	}
 	if err := query.Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("list analytics renditions: %w", err)
@@ -328,6 +349,7 @@ func (s *Service) enqueueRenditionJobs(
 	now time.Time,
 ) (int, error) {
 	queued := 0
+	perAccount := map[string]int{}
 	for _, rendition := range renditions {
 		account, ok := accountByID[rendition.SocialAccountID]
 		if !ok {
@@ -340,11 +362,15 @@ func (s *Service) enqueueRenditionJobs(
 				continue
 			}
 		}
+		if !force && s.adaptiveProvider(account.Platform) && perAccount[account.ID] >= MaxImportedReportSize {
+			continue
+		}
 		inserted, err := s.enqueueRenditionJob(ctx, rendition, account, force, now)
 		if err != nil {
 			return queued, err
 		}
 		if inserted {
+			perAccount[account.ID]++
 			queued++
 		}
 	}
@@ -378,21 +404,12 @@ func (s *Service) enqueueRenditionJob(
 	if missing := platform.MissingAnalyticsScopes(account.GrantedScopes, support.ContentRequiredScopes); len(missing) > 0 {
 		return false, s.recordUnavailable(ctx, subjectRendition, rendition.ID, account, platform.AnalyticsStatusPermissionRequired, "missing_scope", missingScopeMessage(missing))
 	}
-	if !force {
-		due, err := s.subjectDue(ctx, subjectRendition, rendition.ID, now)
-		if err != nil {
-			return false, err
-		}
-		if !due {
-			return false, nil
-		}
-		publishedAt, err := s.renditionPublishedAt(ctx, rendition.PublicationID)
-		if err != nil {
-			return false, err
-		}
-		if providerContentCadence(rendition.Platform, now.Sub(publishedAt)) == 0 {
-			return false, nil
-		}
+	publishedAt, err := s.renditionPublishedAt(ctx, rendition.PublicationID)
+	if err != nil {
+		return false, err
+	}
+	if due, err := s.collectionDue(ctx, account, subjectRendition, rendition.ID, publishedAt, now, force); err != nil || !due {
+		return false, err
 	}
 	payload, err := json.Marshal(struct {
 		RenditionID string `json:"rendition_id"`
@@ -450,7 +467,7 @@ func (s *Service) syncAccount(ctx context.Context, accountID string) error {
 	if costErr != nil {
 		return s.recordFailure(ctx, subjectAccount, account.ID, account, adapter, costErr)
 	}
-	values, metadata, err := fetchAccountMeasurements(ctx, adapter, token, request, account.Platform)
+	values, metadata, err := s.measureAccount(ctx, adapter, token, account, request)
 	settle(err)
 	if err != nil {
 		return s.recordFailure(ctx, subjectAccount, account.ID, account, adapter, err)
@@ -459,11 +476,12 @@ func (s *Service) syncAccount(ctx context.Context, accountID string) error {
 }
 
 func (s *Service) recordAccountSuccess(ctx context.Context, account models.SocialAccount, values platform.AnalyticsValues, metadata map[string]platform.AnalyticsMetricMetadata) error {
-	if err := s.recordSuccess(ctx, subjectAccount, account.ID, account, "", "", values, metadata, accountCadence); err != nil {
+	if err := s.recordSuccess(ctx, subjectAccount, account.ID, account, "", "", values, metadata, s.accountInterval(account.Platform)); err != nil {
 		return err
 	}
-	// A secondary measurement must never cause a successful account read to retry.
-	s.refreshImportedPosts(ctx, account)
+	if s.supplementalEnabled && s.importedRefresh != nil {
+		s.refreshSupplemental(ctx, account)
+	}
 	return nil
 }
 
@@ -510,6 +528,9 @@ func (s *Service) syncRendition(ctx context.Context, renditionID string) error {
 	if err != nil {
 		return err
 	}
+	if privateTikTokUpload(rendition, externalIDs) {
+		return s.recordUnavailable(ctx, subjectRendition, rendition.ID, account, platform.AnalyticsStatusUnsupported, "tiktok_private_receipt", "TikTok did not return a public video ID for this private upload.")
+	}
 	if len(externalIDs) == 0 {
 		return s.recordUnavailable(ctx, subjectRendition, rendition.ID, account, platform.AnalyticsStatusNotFound, "missing_external_id", "The published provider ID is missing.")
 	}
@@ -552,7 +573,7 @@ func (s *Service) syncRendition(ctx context.Context, renditionID string) error {
 	if err != nil {
 		return s.recordFailure(ctx, subjectRendition, rendition.ID, account, adapter, err)
 	}
-	return s.recordSuccess(ctx, subjectRendition, rendition.ID, account, rendition.PublicationID, rendition.ID, values, metadata, providerContentCadence(account.Platform, s.now().Sub(publishedAt)))
+	return s.recordSuccess(ctx, subjectRendition, rendition.ID, account, rendition.PublicationID, rendition.ID, values, metadata, s.renditionInterval(account.Platform, s.now().Sub(publishedAt)))
 }
 
 func (s *Service) resolveAndStoreContentURL(
@@ -632,6 +653,13 @@ func (s *Service) recordSuccess(
 		streak = state.UnchangedStreak + 1
 	}
 	multiplier := 1 << min(streak, 3)
+	// A quiet account is not evidence that its recent posts stopped growing.
+	if s.adaptiveProvider(account.Platform) {
+		multiplier = 1
+		if subjectType == subjectRendition && isVisibilitySurge(state, values, metadata, now) {
+			baseCadence = min(baseCadence, 30*time.Minute)
+		}
+	}
 	nextSyncAt := time.Time{}
 	if baseCadence > 0 {
 		nextSyncAt = now.Add(baseCadence * time.Duration(multiplier))
@@ -823,8 +851,13 @@ func (s *Service) subjectDue(ctx context.Context, subjectType, subjectID string,
 	if state == nil {
 		return true, nil
 	}
-	if state.Status == string(platform.AnalyticsStatusPermissionRequired) ||
-		state.Status == string(platform.AnalyticsStatusUnsupported) {
+	if localAnalyticsGate(state) {
+		return true, nil
+	}
+	if state.Status == string(platform.AnalyticsStatusPermissionRequired) {
+		return false, nil
+	}
+	if state.Status == string(platform.AnalyticsStatusUnsupported) {
 		return true, nil
 	}
 	if state.NextSyncAt.IsZero() {
@@ -847,10 +880,23 @@ func (s *Service) enqueue(ctx context.Context, workspaceID, jobType, payload str
 	if err != nil {
 		return false, err
 	}
+	var request importedSync
+	if jobType == JobTypeImportedSync {
+		if err := json.Unmarshal([]byte(payload), &request); err != nil {
+			return false, err
+		}
+		job.ScopeID = workspaceID
+		job.DedupeKey = request.dedupeKey()
+	}
 	var inserted bool
 	err = s.db.RunInTx(ctx, &sql.TxOptions{}, func(txCtx context.Context, tx bun.Tx) error {
 		if workspaceID != "" {
 			if err := organizationguard.LockWorkspace(txCtx, tx, workspaceID); err != nil {
+				return err
+			}
+		}
+		if jobType == JobTypeImportedSync && request.Page == 0 {
+			if active, err := request.active(txCtx, tx); err != nil || active {
 				return err
 			}
 		}

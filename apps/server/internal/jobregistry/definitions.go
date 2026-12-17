@@ -17,6 +17,7 @@ const (
 	TypeYouTubeProfileSweep     = "youtube_profile_sweep"
 	TypeYouTubeProfileAccount   = "youtube_profile_account"
 	TypeAnalyticsSweep          = "analytics_sweep"
+	TypeAnalyticsImported       = "analytics_imported_sync"
 	TypeAnalyticsAccount        = "analytics_account_sync"
 	TypeAnalyticsRendition      = "analytics_rendition_sync"
 	TypeBillingWebhook          = "billing_paddle_webhook"
@@ -135,6 +136,8 @@ var definitions = map[string]Definition{
 	TypeAnalyticsSweep: providerReadDefinition(TypeAnalyticsSweep, 3, ExecuteAnalytics, RecoverySupersedeSweep,
 		"Analytics collection failed. OpenPost will retry when the failure is temporary.",
 		"A later analytics sweep remains queued; this sweep will not retry."),
+	TypeAnalyticsImported: providerReadDefinition(TypeAnalyticsImported, 3, ExecuteAnalytics, RecoveryRequeue,
+		"Imported analytics collection failed. OpenPost will retry when the failure is temporary.", ""),
 	TypeAnalyticsAccount: providerReadDefinition(TypeAnalyticsAccount, 3, ExecuteAnalytics, RecoveryRequeue,
 		"Analytics collection failed. OpenPost will retry when the failure is temporary.", ""),
 	TypeAnalyticsRendition: providerReadDefinition(TypeAnalyticsRendition, 3, ExecuteAnalytics, RecoveryRequeue,

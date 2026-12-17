@@ -132,6 +132,8 @@ var configTestEnvKeys = []string{
 	"OPENPOST_LINKEDIN_ORGANIZATIONS_ENABLED",
 	"OPENPOST_DISABLE_TIKTOK_DISPLAY_API",
 	"OPENPOST_YOUTUBE_MONETARY_ANALYTICS_ENABLED",
+	"OPENPOST_ANALYTICS_SUPPLEMENTAL_ENABLED",
+	"OPENPOST_ANALYTICS_REACH_ENABLED",
 	"OPENPOST_IMPORTED_ANALYTICS_REFRESH_ENABLED",
 	"THREADS_CLIENT_ID",
 	"THREADS_CLIENT_SECRET",
@@ -205,8 +207,16 @@ func TestImportedAnalyticsRefreshRequiresSelfHostedOptIn(t *testing.T) {
 	require.False(t, Load().ImportedAnalyticsRefreshEnabled)
 	t.Setenv("OPENPOST_IMPORTED_ANALYTICS_REFRESH_ENABLED", "true")
 	require.True(t, Load().ImportedAnalyticsRefreshEnabled)
+	require.False(t, Load().AnalyticsSupplementalEnabled)
+	require.False(t, Load().AnalyticsReachEnabled)
+	t.Setenv("OPENPOST_ANALYTICS_SUPPLEMENTAL_ENABLED", "true")
+	t.Setenv("OPENPOST_ANALYTICS_REACH_ENABLED", "true")
+	require.True(t, Load().AnalyticsSupplementalEnabled)
+	require.True(t, Load().AnalyticsReachEnabled)
 	t.Setenv("OPENPOST_EDITION", EditionCloud)
 	require.False(t, Load().ImportedAnalyticsRefreshEnabled)
+	require.False(t, Load().AnalyticsSupplementalEnabled)
+	require.False(t, Load().AnalyticsReachEnabled)
 }
 
 func TestLoadMCPMode(t *testing.T) {
