@@ -243,7 +243,8 @@ func rereadNativeComments(ctx context.Context, reader platform.InstagramNativeCo
 		plan.checkpoint.ReadAt[item.ID] = planned
 		comments, err := reader.ListComments(ctx, token, account.AccountID, item.ID)
 		if err != nil {
-			log.Printf("[Engagement] comment reread failed account=%s media=%s %s", account.ID, item.ID, platform.ProviderErrorDiagnostic(err))
+			status, code, _, _ := classifyEngagementReadError(err)
+			log.Printf("[Engagement] comment reread failed account=%s media=%s status=%s code=%s %s", account.ID, item.ID, status, code, platform.ProviderErrorDiagnostic(err))
 			break
 		}
 		reads = append(reads, nativeMediaComments{media: item, comments: comments, reread: true})
