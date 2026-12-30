@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"slices"
 	"time"
 
@@ -21,6 +22,8 @@ const (
 	// Of those, reads of media whose count did not change. Media left over wait
 	// for the next sweep, so an account spends at most 60 of these an hour.
 	nativeCommentRereadsPerJob = 5
+	// Time a job keeps back from rereads to store what it already read.
+	nativeCommentCommitMargin = 10 * time.Second
 	// Below the five-minute engagement sweep, so every sweep collects again.
 	nativeCommentCadence = 4 * time.Minute
 	nativeCommentCatchUp = time.Minute
@@ -29,9 +32,8 @@ const (
 )
 
 // nativeCommentCheckpoint is the feed cursor: the last comment count read for
-// each recent media item, and when its comments were last requested. A
-// generation reset clears it, which reads every media item with comments once
-// more.
+// each recent media item, and when it was last read. A generation reset clears
+// it, which reads every media item with comments once more.
 type nativeCommentCheckpoint struct {
 	Version int                  `json:"v"`
 	Counts  map[string]int       `json:"counts"`
@@ -40,6 +42,7 @@ type nativeCommentCheckpoint struct {
 
 type nativeCommentPlan struct {
 	read       []platform.InstagramMediaSummary
+	reread     []platform.InstagramMediaSummary
 	checkpoint nativeCommentCheckpoint
 	deferred   bool
 }
@@ -47,6 +50,7 @@ type nativeCommentPlan struct {
 type nativeMediaComments struct {
 	media    platform.InstagramMediaSummary
 	comments []platform.Comment
+	reread   bool
 }
 
 func decodeNativeCommentCheckpoint(cursor string) nativeCommentCheckpoint {
@@ -65,12 +69,11 @@ func encodeNativeCommentCheckpoint(checkpoint nativeCommentCheckpoint) (string, 
 // planNativeCommentReads reads a media item when its comment count differs from
 // the last count read, or when it is new and has comments. The count alone
 // misses a comment that replaces a deleted one, so media with comments are also
-// reread on the owned-post cadence, longest unread first, after the changed
-// ones. Media published through OpenPost belong to owned-post collection and
+// reread on the owned-post cadence, longest unread first, when the changed ones
+// leave room. Media published through OpenPost belong to owned-post collection and
 // are skipped.
 func planNativeCommentReads(previous nativeCommentCheckpoint, media []platform.InstagramMediaSummary, owned map[string]bool, now time.Time) nativeCommentPlan {
 	plan := nativeCommentPlan{checkpoint: nativeCommentCheckpoint{Version: 1, Counts: map[string]int{}, ReadAt: map[string]time.Time{}}}
-	var rereads []platform.InstagramMediaSummary
 	for _, item := range media {
 		if owned[item.ID] || (!item.PublishedAt.IsZero() && item.PublishedAt.Before(now.Add(-nativeCommentMaxAge))) {
 			continue
@@ -82,8 +85,10 @@ func planNativeCommentReads(previous nativeCommentCheckpoint, media []platform.I
 		}
 		if item.CommentsCount == last {
 			plan.checkpoint.Counts[item.ID] = last
-			if last > 0 && !now.Before(readAt.Add(engagementCadence(item.PublishedAt, now, false))) {
-				rereads = append(rereads, item)
+			// A minute early, so a sweep that starts slightly sooner than the last
+			// one does not skip a turn.
+			if last > 0 && !now.Before(readAt.Add(engagementCadence(item.PublishedAt, now, false)-time.Minute)) {
+				plan.reread = append(plan.reread, item)
 			}
 			continue
 		}
@@ -96,11 +101,10 @@ func planNativeCommentReads(previous nativeCommentCheckpoint, media []platform.I
 		}
 		plan.read = append(plan.read, item)
 	}
-	slices.SortStableFunc(rereads, func(a, b platform.InstagramMediaSummary) int {
+	slices.SortStableFunc(plan.reread, func(a, b platform.InstagramMediaSummary) int {
 		return previous.ReadAt[a.ID].Compare(previous.ReadAt[b.ID])
 	})
-	room := min(nativeCommentRereadsPerJob, nativeCommentReadsPerJob-len(plan.read), len(rereads))
-	plan.read = append(plan.read, rereads[:room]...)
+	plan.reread = plan.reread[:min(nativeCommentRereadsPerJob, nativeCommentReadsPerJob-len(plan.read), len(plan.reread))]
 	return plan
 }
 
@@ -148,13 +152,11 @@ func (s *Service) collectInstagramNativeComments(ctx context.Context, input acco
 	if err != nil {
 		return err
 	}
-	plan := planNativeCommentReads(decodeNativeCommentCheckpoint(state.Cursor), media, owned, s.now())
+	planned := s.now()
+	plan := planNativeCommentReads(decodeNativeCommentCheckpoint(state.Cursor), media, owned, planned)
 	reads := make([]nativeMediaComments, 0, len(plan.read))
 	var failure error
 	for _, item := range plan.read {
-		// Recorded before the outcome, so media that keep failing do not hold the
-		// front of the reread queue.
-		plan.checkpoint.ReadAt[item.ID] = s.now()
 		comments, err := reader.ListComments(ctx, token, authority.Account.AccountID, item.ID)
 		if err != nil {
 			failure = err
@@ -162,6 +164,10 @@ func (s *Service) collectInstagramNativeComments(ctx context.Context, input acco
 		}
 		reads = append(reads, nativeMediaComments{media: item, comments: comments})
 		plan.checkpoint.Counts[item.ID] = item.CommentsCount
+		plan.checkpoint.ReadAt[item.ID] = planned
+	}
+	if failure == nil {
+		reads = append(reads, rereadNativeComments(ctx, reader, token, authority.Account, plan, planned)...)
 	}
 	cursor, err := encodeNativeCommentCheckpoint(plan.checkpoint)
 	if err != nil {
@@ -183,7 +189,14 @@ func (s *Service) collectInstagramNativeComments(ctx context.Context, input acco
 			return errActivityChanged
 		}
 		for _, read := range reads {
+			known, err := knownRereadComments(ctx, tx, latest.Account.ID, read)
+			if err != nil {
+				return err
+			}
 			for _, comment := range read.comments {
+				if known[comment.ID] && !comment.IsOurs {
+					continue
+				}
 				comment.ConversationID = read.media.ID
 				// Comments written before this feed started are history, not news.
 				created := platform.ProviderTime(comment.CreatedAt)
@@ -210,6 +223,50 @@ func (s *Service) collectInstagramNativeComments(ctx context.Context, input acco
 		return s.recordActivityFailure(ctx, state, failure)
 	}
 	return nil
+}
+
+// rereadNativeComments is best effort: the count gives no sign that these media
+// changed, so an error or a slow response must not fail the feed or cost the
+// job the comments it already read. The read time is recorded before the
+// outcome, so media that keep failing do not hold the front of the queue.
+func rereadNativeComments(ctx context.Context, reader platform.InstagramNativeCommentReader, token string, account models.SocialAccount, plan nativeCommentPlan, planned time.Time) []nativeMediaComments {
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-nativeCommentCommitMargin))
+		defer cancel()
+	}
+	var reads []nativeMediaComments
+	for _, item := range plan.reread {
+		if ctx.Err() != nil {
+			break
+		}
+		plan.checkpoint.ReadAt[item.ID] = planned
+		comments, err := reader.ListComments(ctx, token, account.AccountID, item.ID)
+		if err != nil {
+			log.Printf("[Engagement] comment reread failed account=%s media=%s %s", account.ID, item.ID, platform.ProviderErrorDiagnostic(err))
+			break
+		}
+		reads = append(reads, nativeMediaComments{media: item, comments: comments, reread: true})
+	}
+	return reads
+}
+
+// knownRereadComments lists the comments already stored for reread media.
+// Storing them again would refresh every open Inbox without news.
+func knownRereadComments(ctx context.Context, tx bun.Tx, accountID string, read nativeMediaComments) (map[string]bool, error) {
+	known := map[string]bool{}
+	if !read.reread {
+		return known, nil
+	}
+	var ids []string
+	if err := tx.NewSelect().Model((*models.EngagementItem)(nil)).Column("remote_id").
+		Where("social_account_id=? AND conversation_remote_id=?", accountID, read.media.ID).Scan(ctx, &ids); err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		known[id] = true
+	}
+	return known, nil
 }
 
 // persistExternalInstagramComment stores a comment on media published outside

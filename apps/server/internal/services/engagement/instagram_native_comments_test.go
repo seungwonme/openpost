@@ -10,6 +10,7 @@ import (
 	"github.com/openpost/backend/internal/models"
 	"github.com/openpost/backend/internal/platform"
 	"github.com/openpost/backend/internal/services/notifications"
+	"github.com/openpost/backend/internal/services/providerwrite"
 	"github.com/openpost/backend/internal/services/workflows"
 	"github.com/openpost/backend/internal/services/workspaceaccess"
 	"github.com/stretchr/testify/require"
@@ -24,6 +25,7 @@ type nativeCommentProvider struct {
 	mediaLists int
 	reads      []string
 	failing    string
+	hanging    string
 }
 
 func (*nativeCommentProvider) EngagementSupport() platform.EngagementSupport {
@@ -42,8 +44,12 @@ func (p *nativeCommentProvider) ListRecentMedia(_ context.Context, _, accountID 
 	p.mediaLists++
 	return p.media, nil
 }
-func (p *nativeCommentProvider) ListComments(_ context.Context, _, _, mediaID string) ([]platform.Comment, error) {
+func (p *nativeCommentProvider) ListComments(ctx context.Context, _, _, mediaID string) ([]platform.Comment, error) {
 	p.reads = append(p.reads, mediaID)
+	if mediaID == p.hanging {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if mediaID == p.failing {
 		return nil, fmt.Errorf("comments of %q are unavailable", mediaID)
 	}
@@ -220,13 +226,13 @@ func TestInstagramCommentRereadsFollowChangedMediaAndStayBounded(t *testing.T) {
 
 	provider.reads = nil
 	provider.media[9].CommentsCount = 2
-	s.now = func() time.Time { return now.Add(6 * time.Minute) }
+	s.now = func() time.Time { return now.Add(5*time.Minute - 2*time.Second) }
 	executeAccountActivity(t, s, job)
 	require.Equal(t, []string{"media-09", "media-00", "media-01", "media-02", "media-03", "media-04"}, provider.reads)
 	require.WithinDuration(t, s.now().Add(nativeCommentCadence), nativeCommentState(t, s).NextSyncAt, time.Second, "rereads left over wait for the next sweep")
 
 	provider.reads = nil
-	s.now = func() time.Time { return now.Add(12 * time.Minute) }
+	s.now = func() time.Time { return now.Add(10*time.Minute - 4*time.Second) }
 	executeAccountActivity(t, s, job)
 	require.Equal(t, []string{"media-05", "media-06", "media-07", "media-08", "media-00"}, provider.reads, "the longest unread media come first")
 }
@@ -249,26 +255,68 @@ func TestInstagramCommentCheckpointWithoutReadTimesRereadsOnce(t *testing.T) {
 	require.Equal(t, []string{"native-reel"}, provider.reads)
 }
 
-func TestFailingInstagramCommentRereadDoesNotBlockOtherMedia(t *testing.T) {
+func TestInstagramCommentRereadTroubleDoesNotCostTheFeedNewComments(t *testing.T) {
+	for _, trouble := range []string{"failing", "hanging"} {
+		t.Run(trouble, func(t *testing.T) {
+			s, provider := nativeCommentService(t, "instagram_basic instagram_manage_comments")
+			now := time.Now().UTC()
+			provider.media = []platform.InstagramMediaSummary{
+				{ID: "broken", PublishedAt: now.Add(-48 * time.Hour), CommentsCount: 1},
+				{ID: "healthy", PublishedAt: now.Add(-49 * time.Hour), CommentsCount: 1},
+				{ID: "changed", PublishedAt: now.Add(-50 * time.Hour), CommentsCount: 0},
+			}
+			job := accountActivityReceipt(t, s)
+			executeAccountActivity(t, s, job)
+
+			provider.reads = nil
+			if trouble == "failing" {
+				provider.failing = "broken"
+			} else {
+				provider.hanging = "broken"
+			}
+			provider.media[2].CommentsCount = 1
+			provider.comments["changed"] = []platform.Comment{instagramComment("new", "reader", "GRIND", now)}
+			s.now = func() time.Time { return now.Add(31 * time.Minute) }
+			ctx, cancel := context.WithTimeout(providerwrite.WithJobExecution(t.Context(), job.ID, job.Attempts, job.LockedAt), nativeCommentCommitMargin+500*time.Millisecond)
+			defer cancel()
+			require.NoError(t, s.HandleJob(ctx, job.Type, job.Payload))
+
+			require.Equal(t, []string{"changed", "broken"}, provider.reads)
+			count, err := s.db.NewSelect().Model((*models.EngagementItem)(nil)).Where("social_account_id='a' AND remote_id='new'").Count(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, 1, count)
+			state := nativeCommentState(t, s)
+			require.Equal(t, "ok", state.Status)
+			require.WithinDuration(t, s.now().Add(nativeCommentCadence), state.NextSyncAt, time.Second)
+
+			s.now = func() time.Time { return now.Add(36 * time.Minute) }
+			executeAccountActivity(t, s, job)
+			require.Equal(t, []string{"changed", "broken", "healthy"}, provider.reads, "the next sweep continues with the other media")
+		})
+	}
+}
+
+func TestInstagramCommentRereadStoresOnlyNewComments(t *testing.T) {
 	s, provider := nativeCommentService(t, "instagram_basic instagram_manage_comments")
 	now := time.Now().UTC()
-	provider.media = []platform.InstagramMediaSummary{
-		{ID: "broken", PublishedAt: now.Add(-48 * time.Hour), CommentsCount: 1},
-		{ID: "healthy", PublishedAt: now.Add(-49 * time.Hour), CommentsCount: 1},
-	}
+	provider.media = []platform.InstagramMediaSummary{{ID: "native-reel", PublishedAt: now.Add(-48 * time.Hour), CommentsCount: 2}}
+	provider.comments["native-reel"] = []platform.Comment{instagramComment("kept", "reader", "hello", now), instagramComment("deleted", "other", "GRIND", now)}
 	job := accountActivityReceipt(t, s)
 	executeAccountActivity(t, s, job)
+	changes := func(remoteID string) int {
+		count, err := s.db.NewSelect().Table("inbox_changes").Where("engagement_id IN (SELECT id FROM engagement_items WHERE remote_id=?)", remoteID).Count(t.Context())
+		require.NoError(t, err)
+		return count
+	}
+	kept := changes("kept")
+	require.Positive(t, kept)
 
-	provider.reads, provider.failing = nil, "broken"
+	provider.comments["native-reel"][1] = instagramComment("replacement", "other", "GRIND", now.Add(time.Minute))
 	s.now = func() time.Time { return now.Add(31 * time.Minute) }
 	executeAccountActivity(t, s, job)
-	require.Equal(t, []string{"broken"}, provider.reads)
-	require.Equal(t, "failed", nativeCommentState(t, s).Status)
-
-	s.now = func() time.Time { return now.Add(46 * time.Minute) }
-	executeAccountActivity(t, s, job)
-	require.Equal(t, []string{"broken", "healthy"}, provider.reads)
-	require.Equal(t, "ok", nativeCommentState(t, s).Status)
+	require.Len(t, provider.reads, 2)
+	require.Equal(t, kept, changes("kept"))
+	require.Positive(t, changes("replacement"))
 }
 
 func TestInstagramCommentFeedRequiresMediaReadScope(t *testing.T) {

@@ -55,10 +55,13 @@ outside OpenPost, until Meta delivers comment webhooks. One request lists the 25
 most recent media with `comments_count`; comments are read for media whose
 count differs from the last count read, at most ten media per job. A comment
 that replaces a deleted one leaves the count unchanged, so media with comments
-are also reread on the owned-post cadence (`engagementCadence`), after the
-changed media, longest unread first and at most five per job. The feed cursor
-stores the per-media counts and read times, so a generation reset reads them
-again; a cursor without read times rereads each media item once.
+are also reread on the owned-post cadence (`engagementCadence`), longest unread
+first, with whatever the changed media leave of those ten reads and at most five
+per job. Rereads are best effort: they stop ten seconds before the job deadline,
+an error ends them without failing the feed, and only comments not yet stored
+are written. The feed cursor stores the per-media counts and read times, so a
+generation reset reads them again; a cursor without read times rereads each
+media item once.
 Media of published Renditions stay with owned-post collection, and media older
 than 90 days are skipped. Comments are stored through the webhook persistence
 path, with the media as conversation and subject, so a later webhook finds the
