@@ -31,7 +31,7 @@ type InstagramMediaSummary struct {
 }
 
 // InstagramNativeCommentReader lists recent media with their comment counts,
-// so collection reads the comments of only the media whose count changed.
+// so collection reads changed media first and rereads the rest less often.
 type InstagramNativeCommentReader interface {
 	ListRecentMedia(ctx context.Context, token, accountID string) ([]InstagramMediaSummary, error)
 	ListComments(ctx context.Context, token, accountID, mediaID string) ([]Comment, error)

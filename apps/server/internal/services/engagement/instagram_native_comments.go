@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/openpost/backend/internal/inboxactivity"
@@ -17,6 +18,9 @@ const (
 	// Comment reads per job. Media left over keep their previous count and are
 	// read by the next job, one minute later.
 	nativeCommentReadsPerJob = 10
+	// Of those, reads of media whose count did not change. Media left over wait
+	// for the next sweep, so an account spends at most 60 of these an hour.
+	nativeCommentRereadsPerJob = 5
 	// Below the five-minute engagement sweep, so every sweep collects again.
 	nativeCommentCadence = 4 * time.Minute
 	nativeCommentCatchUp = time.Minute
@@ -25,17 +29,19 @@ const (
 )
 
 // nativeCommentCheckpoint is the feed cursor: the last comment count read for
-// each recent media item. A generation reset clears it, which reads every
-// media item with comments once more.
+// each recent media item, and when its comments were last requested. A
+// generation reset clears it, which reads every media item with comments once
+// more.
 type nativeCommentCheckpoint struct {
-	Version int            `json:"v"`
-	Counts  map[string]int `json:"counts"`
+	Version int                  `json:"v"`
+	Counts  map[string]int       `json:"counts"`
+	ReadAt  map[string]time.Time `json:"read_at,omitempty"`
 }
 
 type nativeCommentPlan struct {
-	read     []platform.InstagramMediaSummary
-	counts   map[string]int
-	deferred bool
+	read       []platform.InstagramMediaSummary
+	checkpoint nativeCommentCheckpoint
+	deferred   bool
 }
 
 type nativeMediaComments struct {
@@ -43,35 +49,46 @@ type nativeMediaComments struct {
 	comments []platform.Comment
 }
 
-func decodeNativeCommentCheckpoint(cursor string) map[string]int {
+func decodeNativeCommentCheckpoint(cursor string) nativeCommentCheckpoint {
 	var checkpoint nativeCommentCheckpoint
-	if cursor == "" || json.Unmarshal([]byte(cursor), &checkpoint) != nil || checkpoint.Version != 1 || checkpoint.Counts == nil {
-		return map[string]int{}
+	if cursor == "" || json.Unmarshal([]byte(cursor), &checkpoint) != nil || checkpoint.Version != 1 {
+		return nativeCommentCheckpoint{}
 	}
-	return checkpoint.Counts
+	return checkpoint
 }
 
-func encodeNativeCommentCheckpoint(counts map[string]int) (string, error) {
-	raw, err := json.Marshal(nativeCommentCheckpoint{Version: 1, Counts: counts})
+func encodeNativeCommentCheckpoint(checkpoint nativeCommentCheckpoint) (string, error) {
+	raw, err := json.Marshal(checkpoint)
 	return string(raw), err
 }
 
-// planNativeCommentReads reads a media item only when its comment count differs
-// from the last count read, or when it is new and has comments. Media published
-// through OpenPost belong to owned-post collection and are skipped.
-func planNativeCommentReads(previous map[string]int, media []platform.InstagramMediaSummary, owned map[string]bool, now time.Time) nativeCommentPlan {
-	plan := nativeCommentPlan{counts: map[string]int{}}
+// planNativeCommentReads reads a media item when its comment count differs from
+// the last count read, or when it is new and has comments. The count alone
+// misses a comment that replaces a deleted one, so media with comments are also
+// reread on the owned-post cadence, longest unread first, after the changed
+// ones. Media published through OpenPost belong to owned-post collection and
+// are skipped.
+func planNativeCommentReads(previous nativeCommentCheckpoint, media []platform.InstagramMediaSummary, owned map[string]bool, now time.Time) nativeCommentPlan {
+	plan := nativeCommentPlan{checkpoint: nativeCommentCheckpoint{Version: 1, Counts: map[string]int{}, ReadAt: map[string]time.Time{}}}
+	var rereads []platform.InstagramMediaSummary
 	for _, item := range media {
 		if owned[item.ID] || (!item.PublishedAt.IsZero() && item.PublishedAt.Before(now.Add(-nativeCommentMaxAge))) {
 			continue
 		}
-		last, seen := previous[item.ID]
-		if (seen && last == item.CommentsCount) || (!seen && item.CommentsCount == 0) {
-			plan.counts[item.ID] = item.CommentsCount
+		last, seen := previous.Counts[item.ID]
+		readAt, read := previous.ReadAt[item.ID]
+		if read {
+			plan.checkpoint.ReadAt[item.ID] = readAt
+		}
+		if item.CommentsCount == last {
+			plan.checkpoint.Counts[item.ID] = last
+			if last > 0 && !now.Before(readAt.Add(engagementCadence(item.PublishedAt, now, false))) {
+				rereads = append(rereads, item)
+			}
 			continue
 		}
 		if seen {
-			plan.counts[item.ID] = last
+			plan.checkpoint.Counts[item.ID] = last
 		}
 		if len(plan.read) == nativeCommentReadsPerJob {
 			plan.deferred = true
@@ -79,6 +96,11 @@ func planNativeCommentReads(previous map[string]int, media []platform.InstagramM
 		}
 		plan.read = append(plan.read, item)
 	}
+	slices.SortStableFunc(rereads, func(a, b platform.InstagramMediaSummary) int {
+		return previous.ReadAt[a.ID].Compare(previous.ReadAt[b.ID])
+	})
+	room := min(nativeCommentRereadsPerJob, nativeCommentReadsPerJob-len(plan.read), len(rereads))
+	plan.read = append(plan.read, rereads[:room]...)
 	return plan
 }
 
@@ -103,8 +125,9 @@ func (s *Service) ownedInstagramMedia(ctx context.Context, accountID string, med
 }
 
 // collectInstagramNativeComments lists the account's recent media in one
-// request and reads comments only where the count changed. Comments are stored
-// exactly like webhook-delivered comments on media published outside OpenPost.
+// request and reads comments where the count changed or a reread is due.
+// Comments are stored exactly like webhook-delivered comments on media
+// published outside OpenPost.
 func (s *Service) collectInstagramNativeComments(ctx context.Context, input accountActivityJob, token string) error {
 	state, authority, adapter, err := s.activityCheckpoint(ctx, s.db, input)
 	if errors.Is(err, errActivityChanged) || errors.Is(err, errActivityInactive) {
@@ -129,15 +152,18 @@ func (s *Service) collectInstagramNativeComments(ctx context.Context, input acco
 	reads := make([]nativeMediaComments, 0, len(plan.read))
 	var failure error
 	for _, item := range plan.read {
+		// Recorded before the outcome, so media that keep failing do not hold the
+		// front of the reread queue.
+		plan.checkpoint.ReadAt[item.ID] = s.now()
 		comments, err := reader.ListComments(ctx, token, authority.Account.AccountID, item.ID)
 		if err != nil {
 			failure = err
 			break
 		}
 		reads = append(reads, nativeMediaComments{media: item, comments: comments})
-		plan.counts[item.ID] = item.CommentsCount
+		plan.checkpoint.Counts[item.ID] = item.CommentsCount
 	}
-	cursor, err := encodeNativeCommentCheckpoint(plan.counts)
+	cursor, err := encodeNativeCommentCheckpoint(plan.checkpoint)
 	if err != nil {
 		return err
 	}
